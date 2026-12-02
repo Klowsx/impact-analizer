@@ -1,6 +1,7 @@
 pub mod cross_file;
 pub mod express;
 pub mod extractor;
+pub mod fastify;
 pub mod module_resolver;
 pub mod types;
 pub mod url;
@@ -17,6 +18,7 @@ pub use extractor::{
     ExtractContext, ExtractedFieldRead, ExtractedHttpCall, ExtractedUnresolvedCall, FileExtraction,
     HttpClientKind, extract_file, extract_file_with_context, extract_file_with_imported_axios,
 };
+pub use fastify::{FastifySnapshot, extract_fastify_routes, extract_fastify_snapshot};
 pub use module_resolver::ModuleResolver;
 pub use types::{
     TypeContractDef, TypeContractModule, TypeContractRegistry, TypeFieldDef,

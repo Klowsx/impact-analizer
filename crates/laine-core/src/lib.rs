@@ -8,6 +8,7 @@ pub mod impact;
 pub mod laravel;
 pub mod model;
 pub mod openapi;
+pub mod php_consumer;
 pub mod policy;
 pub mod request;
 pub mod routes;

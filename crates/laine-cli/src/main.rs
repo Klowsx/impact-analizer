@@ -25,8 +25,9 @@ use laine_core::config::{
 };
 use laine_core::error::LaineError;
 use laine_core::fixtures::create_demo_workspace;
-use laine_core::git::{GitRepo, STAGED_REV};
+use laine_core::git::{GitRepo, STAGED_REV, to_git_posix_path};
 use laine_core::model::HttpMethod;
+use laine_core::validate::is_relative_service_path;
 use laine_core::workspace::{
     ClientAmbiguity, DiscoveredRepo, ResolvedContext, WorkspaceRegistry, build_workspace_config,
     discover_workspace_clients_with, infer_workspace_scan_dir, inspect_repo_path,
@@ -275,18 +276,21 @@ struct WorkspaceValidateArgs {
 enum RepoAction {
     /// Register a local Git service repository in laine.toml or a named workspace
     Add {
-        /// Path to the local Git repository
+        /// Path to the local Git checkout or a service directory inside it
         path: PathBuf,
-        /// Unique service name (defaults to the folder name)
+        /// Unique service name (defaults to the checkout folder name)
         #[arg(long)]
         name: Option<String>,
+        /// Service directory relative to the Git checkout root
+        #[arg(long, value_name = "PATH")]
+        subdir: Option<PathBuf>,
         /// Path to laine.toml (ignored when `--workspace` is provided)
         #[arg(long, default_value = "laine.toml")]
         config: PathBuf,
         /// Optional registered workspace name to update instead of `--config`
         #[arg(long)]
         workspace: Option<String>,
-        /// Optional OpenAPI spec path relative to the service repository
+        /// Optional OpenAPI spec path relative to the service directory
         #[arg(long)]
         openapi: Option<PathBuf>,
         /// Base URL(s) belonging to this service (repeatable)
@@ -1020,6 +1024,7 @@ fn handle_repo(action: RepoAction) -> ExitCode {
         RepoAction::Add {
             path,
             name,
+            subdir,
             config,
             workspace,
             openapi,
@@ -1030,6 +1035,14 @@ fn handle_repo(action: RepoAction) -> ExitCode {
                 Ok(repo) => repo,
                 Err(err) => {
                     eprintln!("Cannot add Git repository at {}: {err}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let root = normalize_absolute_path(repo.root());
+            let subdir = match repo_add_subdir(&root, &path, subdir) {
+                Ok(subdir) => subdir,
+                Err(message) => {
+                    eprintln!("{message}");
                     return ExitCode::FAILURE;
                 }
             };
@@ -1045,8 +1058,7 @@ fn handle_repo(action: RepoAction) -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let service_name = name.unwrap_or_else(|| {
-                repo.root()
-                    .file_name()
+                root.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "service".to_string())
             });
@@ -1092,8 +1104,8 @@ fn handle_repo(action: RepoAction) -> ExitCode {
 
             cfg.services.push(ServiceConfig {
                 name: service_name.clone(),
-                path: repo_path_for_config(repo.root(), &target_cfg_path),
-                subdir: None,
+                path: repo_path_for_config(&root, &target_cfg_path),
+                subdir,
                 include: Vec::new(),
                 openapi,
                 routes,
@@ -1177,6 +1189,46 @@ fn handle_repo(action: RepoAction) -> ExitCode {
             }
         }
     }
+}
+
+// Infer a service directory from the input path unless an explicit scope was provided.
+fn repo_add_subdir(
+    root: &Path,
+    input: &Path,
+    subdir: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let path = match subdir {
+        Some(path) => path,
+        None => {
+            let input = normalize_absolute_path(input);
+            input
+                .strip_prefix(root)
+                .map_err(|_| format!("'{}' is outside the Git checkout.", input.display()))?
+                .to_path_buf()
+        }
+    };
+    let portable = path.to_string_lossy().replace('\\', "/");
+    if !is_relative_service_path(&portable) {
+        return Err(
+            "The service directory must be relative and contain no '..' components.".into(),
+        );
+    }
+    let scoped = root.join(&portable);
+    let resolved = normalize_absolute_path(&scoped);
+    if !scoped.is_dir()
+        || !resolved
+            .ancestors()
+            .any(|path| same_repository_path(path, root))
+    {
+        return Err(format!(
+            "Service directory '{}' does not exist inside the Git checkout.",
+            path.display()
+        ));
+    }
+    let portable = to_git_posix_path(Path::new(&portable))
+        .trim_end_matches('/')
+        .to_owned();
+    Ok((!portable.is_empty() && portable != ".").then(|| PathBuf::from(portable)))
 }
 
 // Usa una ruta relativa si el checkout está dentro del directorio del TOML.

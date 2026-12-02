@@ -224,8 +224,8 @@ fn declaration_endpoints(
     }
 }
 
-// Recorre argumentos balanceados y registra separadores de la lista exterior.
-fn skip_php_arguments(bytes: &[u8], start: usize) -> Option<(usize, Vec<usize>)> {
+// Skip balanced arguments and locate top-level commas.
+pub(crate) fn skip_php_arguments(bytes: &[u8], start: usize) -> Option<(usize, Vec<usize>)> {
     let mut i = skip_ws(bytes, start).0;
     let closing = match bytes.get(i)? {
         b'(' => b')',
@@ -355,8 +355,8 @@ fn read_resource_actions(bytes: &[u8], args: usize) -> Option<Vec<String>> {
     Some(actions)
 }
 
-// Cuenta las líneas consumidas por un tramo de cadena antes de retomar el escaneo.
-fn count_newlines(bytes: &[u8]) -> usize {
+// Count the source lines consumed by a byte span.
+pub(crate) fn count_newlines(bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&byte| byte == b'\n').count()
 }
 
@@ -398,8 +398,8 @@ fn push_route(
     });
 }
 
-// Sustituye comentarios por espacios para mantener las posiciones y el UTF-8 original.
-fn strip_php_comments_preserving_lines(source: &str) -> Vec<u8> {
+// Replace comments with spaces while preserving offsets and PHP 8 attributes.
+pub(crate) fn strip_php_comments_preserving_lines(source: &str) -> Vec<u8> {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;
@@ -434,7 +434,8 @@ fn strip_php_comments_preserving_lines(source: &str) -> Vec<u8> {
     out
 }
 
-fn read_ident(bytes: &[u8], start: usize) -> (String, usize) {
+// Read an ASCII identifier at the current byte offset.
+pub(crate) fn read_ident(bytes: &[u8], start: usize) -> (String, usize) {
     let mut i = start;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
@@ -443,7 +444,8 @@ fn read_ident(bytes: &[u8], start: usize) -> (String, usize) {
     (text, i)
 }
 
-fn skip_ws(bytes: &[u8], mut i: usize) -> (usize, usize) {
+// Skip whitespace and count the line breaks it contains.
+pub(crate) fn skip_ws(bytes: &[u8], mut i: usize) -> (usize, usize) {
     let mut nl = 0;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         if bytes[i] == b'\n' {
@@ -454,7 +456,8 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> (usize, usize) {
     (i, nl)
 }
 
-fn skip_php_string(bytes: &[u8], start: usize) -> (usize, usize) {
+// Skip a quoted string without decoding its contents.
+pub(crate) fn skip_php_string(bytes: &[u8], start: usize) -> (usize, usize) {
     let quote = bytes[start];
     let mut i = start + 1;
     let mut nl = 0;
@@ -478,8 +481,8 @@ fn skip_php_string(bytes: &[u8], start: usize) -> (usize, usize) {
     (i, nl)
 }
 
-// Decodifica cadenas PHP literales sin convertir bytes UTF-8 de forma independiente.
-fn read_php_string(bytes: &[u8], start: usize) -> Option<(String, usize, usize)> {
+// Decode a static PHP string without splitting UTF-8 characters.
+pub(crate) fn read_php_string(bytes: &[u8], start: usize) -> Option<(String, usize, usize)> {
     let quote = *bytes.get(start)?;
     if !matches!(quote, b'\'' | b'"') {
         return None;

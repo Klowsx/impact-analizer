@@ -700,6 +700,8 @@ mod tests {
 
     fn customer_services() -> Vec<ServiceConfig> {
         vec![ServiceConfig {
+            subdir: None,
+            include: Vec::new(),
             name: "customer-service".into(),
             path: PathBuf::from("./customer-service"),
             openapi: Some(PathBuf::from("openapi.yaml")),

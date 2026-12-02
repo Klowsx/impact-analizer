@@ -231,7 +231,7 @@ pub fn build_workspace_config(
 ) -> WorkspaceConfig {
     let config_dir_abs = normalize_absolute_path(config_dir);
 
-    let services = repos
+    let services: Vec<_> = repos
         .iter()
         .map(|repo| {
             let repo_abs = normalize_absolute_path(&repo.path);
@@ -257,6 +257,8 @@ pub fn build_workspace_config(
             };
 
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: repo.name.clone(),
                 path: stored_path,
                 openapi: repo.openapi.clone(),
@@ -266,18 +268,11 @@ pub fn build_workspace_config(
         })
         .collect();
 
-    let mut env_vars = BTreeMap::new();
-    for repo in repos {
-        for (key, value) in detect_env_urls_in_repo(&repo.path) {
-            env_vars.entry(key).or_insert(value);
-        }
-    }
-
     WorkspaceConfig {
         version: 1,
+        env: detect_service_env_urls(&services, config_dir),
         services,
         clients: Vec::new(),
-        env: env_vars,
         policy: PolicyConfig {
             fail_on: Severity::High,
             ignore_endpoints: Vec::new(),
@@ -365,26 +360,44 @@ pub fn merge_workspace_config(
         .iter()
         .map(|service| (workspace_service_path(config_dir, service), service))
         .collect();
-    for service in &mut merged.services {
-        if let Some((_, old)) = configured_repos
-            .iter()
-            .find(|(path, _)| same_repository_path(path, &service.path))
-        {
-            retained_names.insert(old.name.as_str());
-            service.name.clone_from(&old.name);
-            service.path.clone_from(&old.path);
-            if old.openapi.is_some() {
-                service.openapi.clone_from(&old.openapi);
+    merged.services = merged
+        .services
+        .into_iter()
+        .flat_map(|service| {
+            let mut retained = Vec::new();
+            for (_, old) in configured_repos
+                .iter()
+                .filter(|(path, _)| same_repository_path(path, &service.path))
+            {
+                retained_names.insert(old.name.as_str());
+                if old.normalized_subdir().is_some() || !old.include.is_empty() {
+                    retained.push((*old).clone());
+                    continue;
+                }
+                let mut service = service.clone();
+                service.name.clone_from(&old.name);
+                service.path.clone_from(&old.path);
+                service.subdir.clone_from(&old.subdir);
+                service.include.clone_from(&old.include);
+                if old.openapi.is_some() {
+                    service.openapi.clone_from(&old.openapi);
+                }
+                if old.routes.is_some() {
+                    service.routes.clone_from(&old.routes);
+                }
+                if old.openapi.is_some() || old.routes.is_some() || !old.base_urls.is_empty() {
+                    service.base_urls.clone_from(&old.base_urls);
+                }
+                retained.push(service);
             }
-            if old.routes.is_some() {
-                service.routes.clone_from(&old.routes);
+            if retained.is_empty() {
+                retained.push(service);
             }
-            if old.openapi.is_some() || old.routes.is_some() || !old.base_urls.is_empty() {
-                service.base_urls.clone_from(&old.base_urls);
-            }
-        }
-    }
+            retained
+        })
+        .collect();
 
+    merged.env = detect_service_env_urls(&merged.services, config_dir);
     merged.env.extend(existing.env.clone());
     merged.clients = existing
         .clients
@@ -406,46 +419,68 @@ pub fn workspace_service_path(config_dir: &Path, service: &ServiceConfig) -> Pat
     normalize_absolute_path(&config_dir.join(&service.path))
 }
 
+/// Resolve a service's directory inside its configured Git checkout.
+pub fn workspace_service_dir(config_dir: &Path, service: &ServiceConfig) -> PathBuf {
+    let root = workspace_service_path(config_dir, service);
+    match service.normalized_subdir() {
+        Some(dir) => root.join(dir),
+        None => root,
+    }
+}
+
 /// Compare canonical repository paths using the platform's path case rules.
 pub fn same_repository_path(a: &Path, b: &Path) -> bool {
     path_starts_with_ci(a, b) && path_starts_with_ci(b, a)
 }
 
-// Lee las URL sugeridas y guarda solo los componentes necesarios para resolver rutas.
-fn detect_env_urls_in_repo(repo_root: &Path) -> BTreeMap<String, String> {
+// Read each service's conventional environment files in configuration order.
+fn detect_service_env_urls(
+    services: &[ServiceConfig],
+    config_dir: &Path,
+) -> BTreeMap<String, String> {
     let mut env_map = BTreeMap::new();
-    for filename in [".env.example", ".env.development"] {
-        let path = repo_root.join(filename);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
-                continue;
-            };
-            let key = raw_key.trim().trim_start_matches("export ").trim();
-            if key.is_empty() {
-                continue;
-            }
-            let key_upper = key.to_ascii_uppercase();
-            if key_upper.contains("SECRET")
-                || key_upper.contains("PASSWORD")
-                || key_upper.contains("TOKEN")
-                || key_upper.contains("KEY")
+    for service in services {
+        let root = workspace_service_path(config_dir, service);
+        let scope = service.snapshot_scope();
+        for filename in [".env.example", ".env.development"] {
+            let path = service.scope_path(filename);
+            if scope.matches(&path)
+                && let Ok(raw) = fs::read_to_string(root.join(path))
             {
-                continue;
-            }
-            let val = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
-            if let Some(url) = matching_http_url(val) {
-                env_map.entry(key.to_string()).or_insert(url);
+                collect_env_urls(&raw, &mut env_map);
             }
         }
     }
     env_map
+}
+
+// Retain only non-secret HTTP URL hints needed for route discovery.
+fn collect_env_urls(raw: &str, env_map: &mut BTreeMap<String, String>) {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_start_matches("export ").trim();
+        if key.is_empty() {
+            continue;
+        }
+        let key_upper = key.to_ascii_uppercase();
+        if key_upper.contains("SECRET")
+            || key_upper.contains("PASSWORD")
+            || key_upper.contains("TOKEN")
+            || key_upper.contains("KEY")
+        {
+            continue;
+        }
+        let val = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
+        if let Some(url) = matching_http_url(val) {
+            env_map.entry(key.to_string()).or_insert(url);
+        }
+    }
 }
 
 struct ProducerCatalog<'a> {
@@ -477,8 +512,11 @@ pub fn discover_workspace_clients(
 pub fn discover_workspace_clients_with(
     config: &mut WorkspaceConfig,
     config_dir: &Path,
-    framework_routes: impl Fn(&GitRepo, &str, &str, &RouteSourceConfig) -> Vec<String>,
+    framework_routes: impl Fn(&GitRepo, &ServiceConfig, &str, &RouteSourceConfig) -> Vec<String>,
 ) -> Vec<ClientAmbiguity> {
+    for (key, value) in detect_service_env_urls(&config.services, config_dir) {
+        config.env.entry(key).or_insert(value);
+    }
     let producers: Vec<_> = config
         .services
         .iter()
@@ -496,11 +534,19 @@ pub fn discover_workspace_clients_with(
             continue;
         }
         let mut observed = BTreeMap::new();
-        collect_consumer_wrapper_paths(
-            &workspace_service_path(config_dir, service),
-            0,
-            &mut observed,
-        );
+        if service.include.is_empty() {
+            collect_consumer_wrapper_paths(
+                &workspace_service_dir(config_dir, service),
+                0,
+                &mut observed,
+            );
+        } else {
+            collect_included_wrapper_paths(
+                &workspace_service_path(config_dir, service),
+                service,
+                &mut observed,
+            );
+        }
         let configured = config.clients_for_consumer(&service.name);
         for (callee, paths) in observed {
             // Existing entries, including legacy global ones, retain their behavior after a scan.
@@ -539,7 +585,7 @@ pub fn discover_workspace_clients_with(
 // Extract Laravel routes when no language adapters are available.
 fn catalog_laravel_routes(
     git: &GitRepo,
-    service_name: &str,
+    service: &ServiceConfig,
     revision: &str,
     config: &RouteSourceConfig,
 ) -> Vec<String> {
@@ -549,7 +595,11 @@ fn catalog_laravel_routes(
     let Ok(files) = git.list_files(revision) else {
         return Vec::new();
     };
-    let selected = config.snapshot_files();
+    let selected: BTreeSet<_> = config
+        .snapshot_files()
+        .into_iter()
+        .map(|file| service.scope_path(&file))
+        .collect();
     let candidates = files
         .into_iter()
         .filter(|file| selected.contains(file))
@@ -558,7 +608,7 @@ fn catalog_laravel_routes(
         .unwrap_or_default()
         .into_iter()
         .flat_map(|(file, raw)| {
-            extract_laravel_routes(service_name, &file, &raw, config.prefix.as_deref())
+            extract_laravel_routes(&service.name, &file, &raw, config.prefix.as_deref())
         })
         .map(|route| route.endpoint.normalized_path)
         .collect()
@@ -568,15 +618,16 @@ fn catalog_laravel_routes(
 fn build_producer_catalog<'a>(
     service: &'a ServiceConfig,
     config_dir: &Path,
-    framework_routes: &impl Fn(&GitRepo, &str, &str, &RouteSourceConfig) -> Vec<String>,
+    framework_routes: &impl Fn(&GitRepo, &ServiceConfig, &str, &RouteSourceConfig) -> Vec<String>,
 ) -> ProducerCatalog<'a> {
-    let git = GitRepo::new(workspace_service_path(config_dir, service));
+    let path = workspace_service_path(config_dir, service);
+    let git = GitRepo::discover(&path).unwrap_or_else(|_| GitRepo::new(path));
     let head = git.resolve_revision("HEAD").ok();
     let revision = head.as_deref().unwrap_or(WORKTREE_REV);
     let mut canonical_routes = BTreeSet::new();
 
     if let Some(openapi_rel) = service.openapi.as_deref() {
-        let path = to_git_posix_path(openapi_rel);
+        let path = service.scope_path(&to_git_posix_path(openapi_rel));
         // Preserve discovery of a newly added spec, with references from its own snapshot.
         let document = head
             .as_deref()
@@ -605,7 +656,7 @@ fn build_producer_catalog<'a>(
 
     if let Some(routes) = &service.routes {
         canonical_routes.extend(
-            framework_routes(&git, &service.name, revision, routes)
+            framework_routes(&git, service, revision, routes)
                 .iter()
                 .map(|path| canonical_route_key(path)),
         );
@@ -710,6 +761,35 @@ fn collect_consumer_wrapper_paths(
             let source = String::from_utf8_lossy(&bytes);
             extract_wrapper_calls_from_source(&source, out);
         }
+    }
+}
+
+// Discover wrappers in explicitly included snapshot files, even across package boundaries.
+fn collect_included_wrapper_paths(
+    path: &Path,
+    service: &ServiceConfig,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let Ok(git) = GitRepo::discover(path) else {
+        return;
+    };
+    let Ok(files) = git.list_files(WORKTREE_REV) else {
+        return;
+    };
+    let scope = service.snapshot_scope();
+    let candidates: Vec<_> = files
+        .into_iter()
+        .filter(|file| {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            is_scannable_ts_source(name) && scope.matches(file)
+        })
+        .collect();
+    for source in git
+        .read_files_batch(WORKTREE_REV, &candidates)
+        .unwrap_or_default()
+        .values()
+    {
+        extract_wrapper_calls_from_source(source, out);
     }
 }
 
@@ -863,7 +943,7 @@ pub fn resolve_context_from_cwd(
     // 1. Explicit `--config`
     if let Some(cfg_path) = explicit_config {
         let cfg = WorkspaceConfig::load_from_path(cfg_path)?;
-        let repo_name = resolve_repo_in_config(cfg_path, &cfg, &cwd_abs, explicit_repo)?;
+        let repo_name = require_repo_in_config(cfg_path, &cfg, &cwd_abs, explicit_repo)?;
         return Ok(ResolvedContext {
             config_path: normalize_absolute_path(cfg_path),
             repo_name,
@@ -888,7 +968,7 @@ pub fn resolve_context_from_cwd(
             )));
         };
         let cfg = WorkspaceConfig::load_from_path(cfg_path)?;
-        let repo_name = resolve_repo_in_config(cfg_path, &cfg, &cwd_abs, explicit_repo)?;
+        let repo_name = require_repo_in_config(cfg_path, &cfg, &cwd_abs, explicit_repo)?;
         return Ok(ResolvedContext {
             config_path: cfg_path.clone(),
             repo_name,
@@ -905,8 +985,8 @@ pub fn resolve_context_from_cwd(
                 nearest_ancestor_cfg = Some(candidate.clone());
             }
             if let Ok(cfg) = WorkspaceConfig::load_from_path(&candidate)
-                && let Ok(repo_name) =
-                    resolve_repo_in_config(&candidate, &cfg, &cwd_abs, explicit_repo)
+                && let Some(repo_name) =
+                    resolve_repo_in_config(&candidate, &cfg, &cwd_abs, explicit_repo)?
             {
                 return Ok(ResolvedContext {
                     config_path: candidate,
@@ -927,7 +1007,7 @@ pub fn resolve_context_from_cwd(
         let Ok(cfg) = WorkspaceConfig::load_from_path(cfg_path) else {
             continue;
         };
-        if let Ok(repo_name) = resolve_repo_in_config(cfg_path, &cfg, &cwd_abs, explicit_repo) {
+        if let Some(repo_name) = resolve_repo_in_config(cfg_path, &cfg, &cwd_abs, explicit_repo)? {
             matches.push(ResolvedContext {
                 config_path: cfg_path.clone(),
                 repo_name,
@@ -968,20 +1048,40 @@ pub fn resolve_context_from_cwd(
     )))
 }
 
-fn resolve_repo_in_config(
+// Report a missing match when the caller explicitly selected the workspace.
+fn require_repo_in_config(
     config_path: &Path,
     config: &WorkspaceConfig,
     cwd_abs: &Path,
     explicit_repo: Option<&str>,
 ) -> Result<String> {
-    if let Some(repo) = explicit_repo {
-        if config.find_service(repo).is_some() {
-            return Ok(repo.to_string());
+    resolve_repo_in_config(config_path, config, cwd_abs, explicit_repo)?.ok_or_else(|| {
+        if let Some(repo) = explicit_repo {
+            LaineError::ConfigInvalid(format!(
+                "service '{repo}' not found in {}",
+                config_path.display()
+            ))
+        } else {
+            LaineError::ConfigInvalid(format!(
+                "current directory {} is not inside any service declared in {}",
+                cwd_abs.display(),
+                config_path.display(),
+            ))
         }
-        return Err(LaineError::ConfigInvalid(format!(
-            "service '{repo}' not found in {}",
-            config_path.display()
-        )));
+    })
+}
+
+// Choose the deepest matching service and reject ties unless a service was specified.
+fn resolve_repo_in_config(
+    config_path: &Path,
+    config: &WorkspaceConfig,
+    cwd_abs: &Path,
+    explicit_repo: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(repo) = explicit_repo {
+        return Ok(config
+            .find_service(repo)
+            .map(|service| service.name.clone()));
     }
 
     let config_dir = config_path
@@ -989,29 +1089,31 @@ fn resolve_repo_in_config(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let mut best_match: Option<(usize, String)> = None;
+    let mut best_depth = 0;
+    let mut best_matches = Vec::new();
     for service in &config.services {
-        let raw_service_path = if service.path.is_absolute() {
-            service.path.clone()
-        } else {
-            config_dir.join(&service.path)
-        };
-        let service_abs = normalize_absolute_path(&raw_service_path);
+        let service_abs = normalize_absolute_path(&workspace_service_dir(config_dir, service));
         if path_starts_with_ci(cwd_abs, &service_abs) {
             let depth = service_abs.components().count();
-            if best_match.as_ref().is_none_or(|(best, _)| depth > *best) {
-                best_match = Some((depth, service.name.clone()));
+            if depth > best_depth {
+                best_depth = depth;
+                best_matches.clear();
+            }
+            if depth == best_depth {
+                best_matches.push(service.name.as_str());
             }
         }
     }
 
-    best_match.map(|(_, name)| name).ok_or_else(|| {
-        LaineError::ConfigInvalid(format!(
-            "current directory {} is not inside any service declared in {}",
+    if best_matches.len() > 1 {
+        return Err(LaineError::ConfigInvalid(format!(
+            "current directory {} matches multiple services ({}) in {}; disambiguate with '--repo <name>'",
             cwd_abs.display(),
-            config_path.display()
-        ))
-    })
+            best_matches.join(", "),
+            config_path.display(),
+        )));
+    }
+    Ok(best_matches.first().map(|name| (*name).to_owned()))
 }
 
 fn inspect_git_repo(name: &str, path: &Path) -> DiscoveredRepo {
@@ -1334,6 +1436,8 @@ mod tests {
             version: 1,
             services: vec![
                 ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "eco-a-api".into(),
                     path: eco_a_api.clone(),
                     openapi: None,
@@ -1341,6 +1445,8 @@ mod tests {
                     base_urls: Vec::new(),
                 },
                 ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "eco-a-web".into(),
                     path: eco_a_web.clone(),
                     openapi: None,
@@ -1361,6 +1467,8 @@ mod tests {
             version: 1,
             services: vec![
                 ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "eco-b-api".into(),
                     path: eco_b_api.clone(),
                     openapi: None,
@@ -1368,6 +1476,8 @@ mod tests {
                     base_urls: Vec::new(),
                 },
                 ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "eco-b-web".into(),
                     path: eco_b_web.clone(),
                     openapi: None,
@@ -1418,6 +1528,8 @@ mod tests {
             WorkspaceConfig {
                 version: 1,
                 services: vec![ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "shared-api".into(),
                     path: shared_api.clone(),
                     openapi: None,
@@ -1571,6 +1683,8 @@ export function reset() {
             version: 1,
             services: vec![
                 ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "cerebro-web".into(),
                     path: backend.clone(),
                     openapi: Some("openapi.yaml".into()),
@@ -1582,6 +1696,8 @@ export function reset() {
                     base_urls: vec!["https://custom.internal".into()],
                 },
                 ServiceConfig {
+                    subdir: None,
+                    include: Vec::new(),
                     name: "portal-v1".into(),
                     path: old_fe.clone(),
                     openapi: None,

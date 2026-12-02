@@ -1093,6 +1093,8 @@ fn handle_repo(action: RepoAction) -> ExitCode {
             cfg.services.push(ServiceConfig {
                 name: service_name.clone(),
                 path: repo_path_for_config(repo.root(), &target_cfg_path),
+                subdir: None,
+                include: Vec::new(),
                 openapi,
                 routes,
                 base_urls,

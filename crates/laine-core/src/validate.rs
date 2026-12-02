@@ -67,7 +67,12 @@ pub struct WorkspaceValidationReport {
 }
 
 /// Return portable route diagnostics for the selected snapshot.
-pub type RouteHealthCheck<'a> = dyn Fn(&GitRepo, &str, &str, &RouteSourceConfig) -> Result<Vec<(String, ExtractionFailure)>>
+pub type RouteHealthCheck<'a> = dyn Fn(
+        &GitRepo,
+        &ServiceConfig,
+        &str,
+        &RouteSourceConfig,
+    ) -> Result<Vec<(String, ExtractionFailure)>>
     + 'a;
 
 impl WorkspaceValidationEntry {
@@ -313,6 +318,7 @@ fn validate_config_entry(
 }
 
 // Check service paths and URL ownership in name order for consistent duplicate diagnostics.
+// Validate services and compare the scopes that share each physical checkout.
 fn validate_services(
     entry: &mut WorkspaceValidationEntry,
     config_dir: &Path,
@@ -321,7 +327,7 @@ fn validate_services(
 ) {
     let mut services: Vec<_> = services.iter().collect();
     services.sort_by_key(|service| &service.name);
-    let mut roots: Vec<(PathBuf, &str)> = Vec::new();
+    let mut roots: Vec<(PathBuf, &ServiceConfig)> = Vec::new();
     let mut claims = BTreeMap::new();
     for service in services {
         let name = Some(service.name.as_str());
@@ -366,23 +372,45 @@ fn validate_services(
         let root = git
             .as_ref()
             .map_or(path, |git| normalize_absolute_path(git.root()));
-        if let Some((_, first)) = roots
-            .iter()
-            .find(|(other, _)| same_repository_path(other, &root))
-        {
-            entry.issue(
-                Error,
-                "duplicate_service_path",
-                name,
-                Some("path"),
-                format!("The service shares a Git checkout with '{first}'."),
-                "Keep one service entry per physical checkout.",
-            );
-        } else {
-            roots.push((root, &service.name));
+        let valid_scope = validate_service_scope(entry, git.as_ref(), service);
+        if valid_scope {
+            for (_, other) in roots
+                .iter()
+                .filter(|(path, _)| same_repository_path(path, &root))
+            {
+                let dir = service.normalized_subdir();
+                let other_dir = other.normalized_subdir();
+                if dir == other_dir && service.includes_overlap(other) {
+                    entry.issue(
+                        Error,
+                        "duplicate_service_path",
+                        name,
+                        Some("path"),
+                        format!(
+                            "The service shares a checkout and directory with '{}'.",
+                            other.name
+                        ),
+                        "Use separate service directories or disjoint include patterns.",
+                    );
+                } else if is_scope_ancestor(dir.as_deref(), other_dir.as_deref())
+                    || is_scope_ancestor(other_dir.as_deref(), dir.as_deref())
+                {
+                    entry.issue(
+                        Warning,
+                        "overlapping_service_scope",
+                        name,
+                        Some("subdir"),
+                        format!("The service directory overlaps with '{}'.", other.name),
+                        "Use non-nested service directories when possible.",
+                    );
+                }
+            }
+            roots.push((root, service));
         }
         validate_service_urls(entry, service, &mut claims);
-        validate_service_sources(entry, git.as_ref(), service, route_check);
+        if valid_scope {
+            validate_service_sources(entry, git.as_ref(), service, route_check);
+        }
     }
     for owners in claims.values().filter(|owners| owners.len() > 1) {
         let (first, index) = owners[0];
@@ -399,6 +427,79 @@ fn validate_services(
             "Assign a distinct origin or path prefix to each service.",
         );
     }
+}
+
+// Compare whole POSIX directory components when looking for nested scopes.
+fn is_scope_ancestor(parent: Option<&str>, child: Option<&str>) -> bool {
+    child.is_some_and(|child| {
+        parent.is_none_or(|parent| {
+            child
+                .strip_prefix(parent)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+    })
+}
+
+/// Check the relative path syntax used for service directories and include patterns.
+pub fn is_relative_service_path(path: &str) -> bool {
+    !path.starts_with(['/', '\\'])
+        && !matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+        && !path.split(['/', '\\']).any(|part| part == "..")
+}
+
+// Validate portable scope syntax and confirm the service directory is inside the checkout.
+fn validate_service_scope(
+    entry: &mut WorkspaceValidationEntry,
+    git: Option<&GitRepo>,
+    service: &ServiceConfig,
+) -> bool {
+    let name = Some(service.name.as_str());
+    let mut valid = true;
+    if let Some(subdir) = &service.subdir {
+        if !is_relative_service_path(&subdir.to_string_lossy()) {
+            valid = false;
+            entry.issue(
+                Error,
+                "invalid_service_subdir",
+                name,
+                Some("subdir"),
+                "The service directory must be relative and contain no '..' components.",
+                "Use a directory relative to the Git checkout.",
+            );
+        } else if let (Some(git), Some(dir)) = (git, service.normalized_subdir()) {
+            let root = normalize_absolute_path(git.root());
+            let scoped = root.join(dir);
+            if !scoped.is_dir()
+                || !normalize_absolute_path(&scoped)
+                    .ancestors()
+                    .any(|ancestor| same_repository_path(ancestor, &root))
+            {
+                valid = false;
+                entry.issue(
+                    Error,
+                    "missing_service_subdir",
+                    name,
+                    Some("subdir"),
+                    "The service directory does not exist inside the Git checkout.",
+                    "Use a directory that exists inside the checkout.",
+                );
+            }
+        }
+    }
+    for (index, pattern) in service.include.iter().enumerate() {
+        if pattern.trim().is_empty() || !is_relative_service_path(pattern) {
+            valid = false;
+            entry.issue(
+                Error,
+                "invalid_service_include",
+                name,
+                Some(&format!("include[{index}]")),
+                "Include patterns must be non-empty, relative, and contain no '..' components.",
+                "Use a Git-relative glob such as 'apps/web/**'.",
+            );
+        }
+    }
+    valid
 }
 
 // Normalize URL claims using the same matcher as consumer discovery without echoing URL values.
@@ -495,7 +596,7 @@ fn validate_service_sources(
                 "Use a repository-relative OpenAPI path.",
             );
         }
-        normalized
+        normalized.map(|file| service.scope_path(&file))
     });
     let Some(git) = git else { return };
     let head = git.resolve_revision("HEAD").ok();
@@ -545,7 +646,7 @@ fn validate_service_sources(
         validate_routes(
             entry,
             git,
-            &service.name,
+            service,
             routes,
             head.as_deref(),
             revision_for,
@@ -619,20 +720,18 @@ fn validate_openapi(
 fn validate_routes<'a>(
     entry: &mut WorkspaceValidationEntry,
     git: &GitRepo,
-    service: &str,
+    service: &ServiceConfig,
     routes: &RouteSourceConfig,
     head: Option<&'a str>,
     revision_for: impl Fn(&str) -> Option<&'a str>,
     route_check: Option<&RouteHealthCheck<'_>>,
 ) {
-    let name = Some(service);
+    let name = Some(service.name.as_str());
     let uses_defaults = routes.files.is_empty() && routes.framework == RouteFramework::Laravel;
     let mut revisions = BTreeSet::new();
     for file in routes.snapshot_files() {
-        match relative_snapshot_path(Path::new(&file))
-            .as_deref()
-            .and_then(&revision_for)
-        {
+        let scoped = relative_snapshot_path(Path::new(&file)).map(|file| service.scope_path(&file));
+        match scoped.as_deref().and_then(&revision_for) {
             Some(revision) => {
                 revisions.insert(revision);
                 if revision == WORKTREE_REV && !uses_defaults {
@@ -641,7 +740,10 @@ fn validate_routes<'a>(
                         "uncommitted_route_file",
                         name,
                         Some("routes.files"),
-                        format!("Route file '{file}' exists only in the worktree."),
+                        format!(
+                            "Route file '{}' exists only in the worktree.",
+                            scoped.as_deref().unwrap_or(&file)
+                        ),
                         "Commit the route file so HEAD-based analyses can read it.",
                     );
                 }
@@ -651,7 +753,10 @@ fn validate_routes<'a>(
                 "missing_route_file",
                 name,
                 Some("routes.files"),
-                format!("Route file '{file}' is missing from HEAD and the worktree."),
+                format!(
+                    "Route file '{}' is missing from HEAD and the worktree.",
+                    scoped.as_deref().unwrap_or(&file)
+                ),
                 "Set routes.files to repository-relative files that exist.",
             ),
             None => {}

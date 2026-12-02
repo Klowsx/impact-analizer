@@ -473,24 +473,40 @@ fn prune_entries(tx: &Transaction<'_>, retention: RetentionPolicy) -> rusqlite::
 #[derive(Serialize)]
 struct ConfigFingerprint<'a> {
     service_base_urls: BTreeMap<&'a str, &'a [String]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    service_scopes: BTreeMap<&'a str, ServiceScopeFingerprint<'a>>,
     clients: &'a [CustomClientConfig],
     env: &'a BTreeMap<String, String>,
 }
 
-/// Calcula la huella de las opciones que pueden cambiar la extracción.
+#[derive(Serialize)]
+struct ServiceScopeFingerprint<'a> {
+    subdir: Option<String>,
+    include: &'a [String],
+}
+
 /// Uses a deterministic 64-bit FNV-1a hex fingerprint over the extraction-relevant
-/// configuration fields (`services.base_urls`, `clients`, and `env`).
-///
-/// Any change to service base URLs, custom clients, or environment variables produces a new
-/// fingerprint and automatically invalidates cached repository extractions.
+/// configuration fields, including active service scopes.
 pub fn compute_config_hash(config: &WorkspaceConfig) -> String {
     let mut service_base_urls: BTreeMap<&str, &[String]> = BTreeMap::new();
+    let mut service_scopes = BTreeMap::new();
     for service in &config.services {
         service_base_urls.insert(service.name.as_str(), service.base_urls.as_slice());
+        let subdir = service.normalized_subdir();
+        if subdir.is_some() || !service.include.is_empty() {
+            service_scopes.insert(
+                service.name.as_str(),
+                ServiceScopeFingerprint {
+                    subdir,
+                    include: &service.include,
+                },
+            );
+        }
     }
 
     let fingerprint = ConfigFingerprint {
         service_base_urls,
+        service_scopes,
         clients: &config.clients,
         env: &config.env,
     };
@@ -748,6 +764,8 @@ mod tests {
         WorkspaceConfig {
             version: 1,
             services: vec![ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "customer-service".into(),
                 path: "./customer-service".into(),
                 openapi: Some("openapi.yaml".into()),
@@ -905,5 +923,21 @@ mod tests {
             .env
             .insert("API_URL".into(), "https://prod.internal".into());
         assert_ne!(h_base, compute_config_hash(&env_changed));
+    }
+
+    // Preserve equivalent directory spellings and invalidate either scope change.
+    #[test]
+    fn config_hash_covers_service_scope() {
+        let mut config = sample_config();
+        let unscoped = compute_config_hash(&config);
+        config.services[0].subdir = Some(".".into());
+        assert_eq!(unscoped, compute_config_hash(&config));
+        config.services[0].subdir = Some("apps/api".into());
+        let scoped = compute_config_hash(&config);
+        assert_ne!(unscoped, scoped);
+        config.services[0].subdir = Some("./apps/api/".into());
+        assert_eq!(scoped, compute_config_hash(&config));
+        config.services[0].include.push("packages/shared/**".into());
+        assert_ne!(scoped, compute_config_hash(&config));
     }
 }

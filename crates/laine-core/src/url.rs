@@ -139,6 +139,8 @@ mod tests {
     // Build service configs with only the URLs needed for matching.
     fn service(name: &str, bases: &[&str]) -> ServiceConfig {
         ServiceConfig {
+            subdir: None,
+            include: Vec::new(),
             name: name.into(),
             path: name.into(),
             openapi: None,

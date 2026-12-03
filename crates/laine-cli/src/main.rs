@@ -9,8 +9,9 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use laine_cli::engine::{
-    AnalyzeRequest, ConsumerRevision, ConsumersRequest, catalog_workspace_routes, index_workspace,
-    query_endpoint_consumers, run_analysis_with_consumer_revision,
+    AnalyzeRequest, ConsumerRevision, ConsumersRequest, SimulateRequest, SimulationChangeArgs,
+    catalog_workspace_routes, index_workspace, query_endpoint_consumers,
+    run_analysis_with_consumer_revision, run_simulation,
 };
 use laine_cli::mcp::{ServerDefaults, serve};
 use laine_cli::report::{
@@ -26,7 +27,7 @@ use laine_core::config::{
 use laine_core::error::LaineError;
 use laine_core::fixtures::create_demo_workspace;
 use laine_core::git::{GitRepo, STAGED_REV, to_git_posix_path};
-use laine_core::model::HttpMethod;
+use laine_core::model::{AnalysisReport, HttpMethod};
 use laine_core::validate::is_relative_service_path;
 use laine_core::workspace::{
     ClientAmbiguity, DiscoveredRepo, ResolvedContext, WorkspaceRegistry, build_workspace_config,
@@ -130,6 +131,8 @@ enum Commands {
     },
     /// List direct and indirect consumers of a service endpoint
     Consumers(ConsumersArgs),
+    /// Predict the consumer impact of a hypothetical contract change
+    Simulate(SimulateArgs),
     /// Serve read-only Laine tools over MCP stdio
     Mcp {
         /// Default path to laine.toml
@@ -175,6 +178,32 @@ enum Commands {
         #[arg(long, value_enum, ignore_case = true, default_value_t = ConsumerRevision::Head)]
         consumer_revision: ConsumerRevision,
     },
+}
+
+#[derive(Debug, Args)]
+struct SimulateArgs {
+    /// Path to laine.toml, discovered from the current directory when omitted
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Named workspace from the local workspace registry
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Producer service name, inferred from the current directory when omitted
+    #[arg(long)]
+    service: Option<String>,
+    /// HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE)
+    #[arg(long, value_parser = parse_http_method)]
+    method: HttpMethod,
+    /// Route template or concrete path, such as /customers/:id or /customers/42
+    #[arg(long)]
+    path: String,
+    #[command(flatten)]
+    change: SimulationChangeArgs,
+    /// Producer catalog revision (commit, branch, tag, STAGED, or WORKTREE)
+    #[arg(long, default_value = "HEAD")]
+    producer_revision: String,
+    #[command(flatten)]
+    output: AnalysisOutput,
 }
 
 #[derive(Debug, Args)]
@@ -329,12 +358,22 @@ enum OutputFormat {
     Markdown,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, Args)]
 struct AnalysisOutput {
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
     format: OutputFormat,
+    /// Bypass the SQLite incremental extraction cache
+    #[arg(long)]
     no_cache: bool,
+    /// Suppress evidence snippets and detailed errors
+    #[arg(long)]
     no_snippets: bool,
+    /// Include the local checkout roots in the JSON report
+    #[arg(long)]
     include_repo_roots: bool,
+    /// Revision of consumer checkouts, including client code in the producer repo
+    #[arg(long, value_enum, ignore_case = true, default_value_t = ConsumerRevision::Head)]
     consumer_revision: ConsumerRevision,
 }
 
@@ -469,6 +508,7 @@ fn main() -> ExitCode {
             )
         }
         Commands::Consumers(args) => execute_consumers(args),
+        Commands::Simulate(args) => execute_simulate(args),
         Commands::Mcp {
             config,
             workspace,
@@ -534,7 +574,11 @@ fn parse_cli() -> Result<Cli, ExitCode> {
             let command = args.get(1).and_then(|command| command.to_str());
             let validation = command == Some("workspace")
                 && args.get(2).is_some_and(|action| action == "validate");
-            if !(validation || matches!(command, Some("analyze" | "check" | "consumers")))
+            if !(validation
+                || matches!(
+                    command,
+                    Some("analyze" | "check" | "consumers" | "simulate")
+                ))
                 || !error.use_stderr()
             {
                 let _ = error.print();
@@ -559,6 +603,8 @@ fn parse_cli() -> Result<Cli, ExitCode> {
                     "Invalid workspace validation arguments. Run the command with --help."
                 } else if command == Some("consumers") {
                     "Invalid consumers arguments. Run the command with --help."
+                } else if command == Some("simulate") {
+                    "Invalid simulation arguments. Run the command with --help."
                 } else {
                     "Invalid analysis arguments. Run the command with --help."
                 };
@@ -1380,15 +1426,63 @@ fn filter_selected_repos(
     Ok(selected)
 }
 
-// Imprime el resultado del análisis o un error estructurado para el formato solicitado.
+// Analyze the selected revisions and render the report.
 fn execute_analysis(req: AnalyzeRequest, output: AnalysisOutput) -> ExitCode {
     let started = Instant::now();
-    match run_analysis_with_consumer_revision(
+    let result = run_analysis_with_consumer_revision(
         &req,
         output.no_cache,
         output.include_repo_roots && matches!(output.format, OutputFormat::Json),
         output.consumer_revision,
-    ) {
+    );
+    print_impact_result("Analysis", result, output, started)
+}
+
+// Reject incompatible flags before reading a workspace or producer snapshot.
+fn execute_simulate(args: SimulateArgs) -> ExitCode {
+    let output = args.output;
+    let change = match args.change.validate(&args.path) {
+        Ok(change) => change,
+        Err(message) => {
+            if matches!(output.format, OutputFormat::Json) {
+                print_json_error(
+                    USAGE_EXIT_CODE,
+                    "invalid_arguments",
+                    "check_command_help",
+                    &message,
+                );
+            } else {
+                eprintln!("Invalid simulation arguments: {message}");
+            }
+            return ExitCode::from(USAGE_EXIT_CODE);
+        }
+    };
+    let started = Instant::now();
+    let result = run_simulation(
+        &SimulateRequest {
+            config_path: args.config,
+            workspace: args.workspace,
+            service: args.service,
+            method: args.method,
+            path: args.path,
+            change,
+            producer_revision: args.producer_revision,
+        },
+        output.no_cache,
+        output.include_repo_roots && matches!(output.format, OutputFormat::Json),
+        output.consumer_revision,
+    );
+    print_impact_result("Simulate", result, output, started)
+}
+
+// Render the impact report and preserve its policy exit code.
+fn print_impact_result(
+    command: &str,
+    result: Result<AnalysisReport, LaineError>,
+    output: AnalysisOutput,
+    started: Instant,
+) -> ExitCode {
+    match result {
         Ok(mut report) => {
             if output.no_snippets {
                 omit_snippets(&mut report);
@@ -1420,7 +1514,7 @@ fn execute_analysis(req: AnalyzeRequest, output: AnalysisOutput) -> ExitCode {
             ExitCode::from(exit_code)
         }
         Err(err) => {
-            print_analysis_error("Analysis", &err, output);
+            print_analysis_error(command, &err, output);
             ExitCode::FAILURE
         }
     }

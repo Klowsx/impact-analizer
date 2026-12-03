@@ -369,15 +369,28 @@ fn producer_sources(
             description: producer_description(change, base),
             ..ProducerEvidence::default()
         };
-        if let Some(source) = contract.and_then(|contract| contract.source_for_change(change)) {
+        let endpoint = change.endpoint();
+        let request_addition = matches!(
+            change,
+            ContractChange::RequestFieldAddedRequired { .. }
+                | ContractChange::RequiredParameterAdded { .. }
+        );
+        // Hypothetical additions have no field declaration in the original snapshot.
+        let source = contract.and_then(|contract| {
+            contract.source_for_change(change).or_else(|| {
+                request_addition
+                    .then(|| contract.endpoints.get(endpoint)?.source())
+                    .flatten()
+            })
+        });
+        if let Some(source) = source {
             if !source.file.is_empty() {
                 result.file.clone_from(&source.file);
             }
             result.json_pointer = (!source.pointer.is_empty()).then(|| source.pointer.clone());
             result.span = source.span.clone();
             result.line = source.span.as_ref().map(|span| span.line);
-        } else if matches!(change, ContractChange::EndpointRemoved { .. }) {
-            let endpoint = change.endpoint();
+        } else if request_addition || matches!(change, ContractChange::EndpointRemoved { .. }) {
             let key = (
                 endpoint.service.clone(),
                 endpoint.method,

@@ -197,9 +197,10 @@ fn negotiates_mcp_and_lists_read_only_tools() {
     );
     let response = mcp.request(json!(2), "tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for (tool, name) in tools.iter().zip([
         "laine_consumers",
+        "laine_simulate_change",
         "laine_analyze",
         "laine_explain_policy",
         "laine_workspace_validate",

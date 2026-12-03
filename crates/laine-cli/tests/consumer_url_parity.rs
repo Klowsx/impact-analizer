@@ -6,6 +6,58 @@ use laine_core::php_consumer::{PhpConfigMap, PhpExtractContext, extract_php_file
 use laine_py::{PyExtractContext, extract_python_file};
 use laine_ts::{ExtractContext, extract_file_with_context};
 
+// All three extractors ignore absolute URLs outside the configured service bases.
+#[test]
+fn consumers_ignore_unmatched_static_external_urls() {
+    let services = [ServiceConfig {
+        subdir: None,
+        include: Vec::new(),
+        name: "internal".into(),
+        path: "internal".into(),
+        openapi: None,
+        routes: None,
+        base_urls: vec!["https://internal.example.test".into()],
+    }];
+    let env = BTreeMap::new();
+    let ts = extract_file_with_context(
+        "consumer.ts",
+        "fetch('https://external.example.test/status');",
+        ExtractContext {
+            services: &services,
+            clients: &[],
+            env: &env,
+        },
+    )
+    .unwrap();
+    let py = extract_python_file(
+        "consumer.py",
+        "import httpx\nhttpx.get('https://external.example.test/status')\n",
+        PyExtractContext {
+            services: &services,
+            clients: &[],
+            env: &env,
+        },
+    );
+    let php = extract_php_file(
+        "consumer.php",
+        "<?php Http::get('https://external.example.test/status');",
+        PhpExtractContext {
+            services: &services,
+            clients: &[],
+            env: &env,
+            config_values: &PhpConfigMap::new(),
+        },
+    );
+    assert_eq!(
+        [
+            (ts.calls.len(), ts.unresolved_calls.len()),
+            (py.calls.len(), py.unresolved_calls.len()),
+            (php.calls.len(), php.unresolved_calls.len()),
+        ],
+        [(0, 0); 3]
+    );
+}
+
 // Check that TypeScript, Python, and PHP choose the same targets for env bases and custom wrappers.
 #[test]
 fn consumers_resolve_urls_and_report_ambiguity_identically() {

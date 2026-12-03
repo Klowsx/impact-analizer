@@ -53,15 +53,20 @@ struct Workspace(PathBuf);
 impl Workspace {
     // Create independent producer and consumer checkouts with a breaking producer revision.
     fn new(name: &str) -> Self {
+        Self::with_contract(name, OPENAPI)
+    }
+
+    // Use the supplied baseline contract to exercise different request methods.
+    fn with_contract(name: &str, openapi: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("laine-e2e-php-{}-{name}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let workspace = Self(dir);
         workspace.write("laine.toml", CONFIG);
-        workspace.write("api/openapi.yaml", OPENAPI);
+        workspace.write("api/openapi.yaml", openapi);
         workspace.git("api", &["init", "-b", "main"]);
         workspace.commit("api", "test(fixtures): establish producer baseline");
         workspace.git("api", &["checkout", "-b", "changed"]);
-        let changed = OPENAPI
+        let changed = openapi
             .replace("                  legacy: {type: string}\n", "")
             .replace("total: {type: number}", "total: {type: string}")
             .replace("name: region,", "name: region, required: true,")
@@ -236,12 +241,12 @@ class Orders {
         $value = $body['legacy'];
         $this->client->post('/orders', [
             'json' => ['currency' => 'USD'],
-            'query' => ['region' => 'west'],
-            'headers' => ['x-revision' => 1],
+            'query' => ['region' => 42],
+            'headers' => ['x-revision' => '42'],
         ]);
         $this->client->request('POST', '/orders', [
             'json' => ['currency' => 3],
-            'query' => ['region' => true],
+            'query' => [],
             'headers' => ['X-Revision' => 'old'],
         ]);
     }
@@ -344,17 +349,34 @@ fn scoped_php_config_changes_invalidate_cached_php_in_each_snapshot() {
 
     workspace.write(&format!("consumer/{config}"), &changed);
     let worktree = workspace.analyze("changed", &["--consumer-revision=worktree"], 0);
-    assert_eq!(worktree.unresolved_calls.len(), 1);
-    assert_eq!(worktree.unresolved_calls[0].evidence.file, source);
+    assert!(worktree.unresolved_calls.is_empty());
+    assert!(
+        worktree
+            .findings
+            .iter()
+            .all(|finding| finding.consumers.is_empty())
+    );
     let staged = workspace.analyze("changed", &["--consumer-revision=staged"], 2);
     assert!(staged.unresolved_calls.is_empty());
     workspace.git("consumer", &["add", config]);
     let staged = workspace.analyze("changed", &["--consumer-revision=staged"], 0);
-    assert_eq!(staged.unresolved_calls.len(), 1);
+    assert!(staged.unresolved_calls.is_empty());
+    assert!(
+        staged
+            .findings
+            .iter()
+            .all(|finding| finding.consumers.is_empty())
+    );
 
     workspace.commit("consumer", "test(fixtures): replace the Laravel config URL");
     let cached = workspace.analyze("changed", &[], 0);
-    assert_eq!(cached.unresolved_calls.len(), 1);
+    assert!(cached.unresolved_calls.is_empty());
+    assert!(
+        cached
+            .findings
+            .iter()
+            .all(|finding| finding.consumers.is_empty())
+    );
     let uncached = workspace.analyze("changed", &["--no-cache"], 0);
     assert_eq!(cached.unresolved_calls, uncached.unresolved_calls);
     assert_eq!(cached.findings, uncached.findings);
@@ -364,19 +386,32 @@ fn scoped_php_config_changes_invalidate_cached_php_in_each_snapshot() {
 #[test]
 fn custom_client_and_dynamic_url_preserve_evidence_without_caching_source() {
     const SECRET: &str = "PHP_SQLITE_SECRET_SENTINEL_294C51F8";
+    const PASSWORD: &str = "SECRET_PHP_CONFIG_USERINFO_294C51F8";
+    const TOKEN: &str = "SECRET_PHP_CONFIG_TOKEN_294C51F8";
+    const FRAGMENT: &str = "SECRET_PHP_CONFIG_FRAGMENT_294C51F8";
+    const NON_URL: &str = "SECRET_PHP_CONFIG_VALUE_294C51F8";
+    const FILESYSTEM: &str = "SECRET_PHP_CONFIG_FILESYSTEM_294C51F8";
+    const ROUTE_QUERY: &str = "SECRET_PHP_CONFIG_ROUTE_QUERY_294C51F8";
     let workspace = Workspace::new("privacy");
     let config = format!(
-        "{CONFIG}\n[[clients]]\nconsumer_service = \"billing\"\ncallee = \"apiClient\"\ntarget_service = \"api\"\npath_prefix = \"/orders\"\n"
+        "{CONFIG}\n[[clients]]\nconsumer_service = \"billing\"\ncallee = \"apiClient.fetch\"\ntarget_service = \"api\"\npath_prefix = \"/orders\"\n"
     );
     workspace.write("laine.toml", &config);
     workspace.write(
         "consumer/config/services.php",
-        "<?php return ['api' => ['url' => env('BILLING_URL', 'https://api.example.test')]];",
+        &format!(
+            "<?php return [
+    'api' => ['url' => env('BILLING_URL', 'https://user:{PASSWORD}@api.example.test?token={TOKEN}#{FRAGMENT}')],
+    'secret' => '{NON_URL}',
+    'storage' => ['path' => '/var/lib/{FILESYSTEM}'],
+    'prefix' => '/orders?token={ROUTE_QUERY}',
+];"
+        ),
     );
     workspace.write(
         "consumer/orders.php",
         &format!(
-            "<?php\n$custom = $apiClient->get('/');\n$custom->json('legacy'); // {SECRET}\nHttp::baseUrl(config('services.api.url'))->get('/orders?token={SECRET}');\nHttp::get(dynamic_url('{SECRET}'));\n"
+            "<?php\n$custom = $apiClient->fetch('/');\n$custom->json('legacy'); // {SECRET}\n$res = Http::baseUrl(config('services.api.url'))->get('/orders?token={SECRET}');\n$res->json('total');\nHttp::get(dynamic_url('{SECRET}'));\nHttp::get('/orders');\nHttp::baseUrl(env('UNMAPPED_URL'))->get('/orders');\nHttp::get('https://external.example.test/status');\n"
         ),
     );
     workspace.commit("consumer", "test(fixtures): add custom and dynamic clients");
@@ -389,14 +424,26 @@ fn custom_client_and_dynamic_url_preserve_evidence_without_caching_source() {
         3,
         "Response field: legacy",
     );
-    assert_eq!(report.unresolved_calls.len(), 1);
-    let call = &report.unresolved_calls[0];
-    assert_eq!(call.evidence.line, 5);
-    assert_eq!(call.evidence.snippet, "Unresolved HTTP call");
-    assert_eq!(
-        call.reason,
-        "dynamic URL expression cannot be resolved statically"
+    assert_confirmed_finding(
+        &report,
+        |change| matches!(change, ContractChange::ResponseFieldTypeChanged { .. }),
+        "orders.php",
+        5,
+        "Response field: total",
     );
+    assert_eq!(report.unresolved_calls.len(), 3);
+    for (call, (line, reason)) in report.unresolved_calls.iter().zip([
+        (6, "dynamic URL expression cannot be resolved statically"),
+        (7, "relative URL on HTTP client without static base_url"),
+        (
+            8,
+            "unmapped environment variable (configure under [env] in laine.toml)",
+        ),
+    ]) {
+        assert_eq!(call.evidence.line, line);
+        assert_eq!(call.evidence.snippet, "Unresolved HTTP call");
+        assert_eq!(call.reason, reason);
+    }
 
     let redacted = workspace.analyze("changed", &["--no-snippets"], 2);
     assert!(
@@ -421,11 +468,22 @@ fn custom_client_and_dynamic_url_preserve_evidence_without_caching_source() {
             .windows(b"orders.php".len())
             .any(|window| window == b"orders.php")
     );
-    assert!(
-        !cache
-            .windows(SECRET.len())
-            .any(|window| window == SECRET.as_bytes())
-    );
+    for sentinel in [
+        SECRET,
+        PASSWORD,
+        TOKEN,
+        FRAGMENT,
+        NON_URL,
+        FILESYSTEM,
+        ROUTE_QUERY,
+    ] {
+        assert!(
+            !cache
+                .windows(sentinel.len())
+                .any(|window| window == sentinel.as_bytes()),
+            "Unexpected private fixture value in SQLite: {sentinel}"
+        );
+    }
 
     workspace.analyze("main", &[], 0);
     workspace.write(
@@ -434,7 +492,67 @@ fn custom_client_and_dynamic_url_preserve_evidence_without_caching_source() {
     );
     let blocked = workspace.analyze("main", &[], 2);
     assert!(blocked.findings.is_empty());
-    assert_eq!(blocked.unresolved_calls.len(), 1);
+    assert_eq!(blocked.unresolved_calls.len(), 3);
+}
+
+// Static external requests pass strict unresolved-call policy through the CLI.
+#[test]
+fn external_php_urls_do_not_trigger_unresolved_policy() {
+    let workspace = Workspace::new("external");
+    workspace.write(
+        "laine.toml",
+        &format!("{CONFIG}\n[policy]\nfail_on_unresolved = true\n"),
+    );
+    workspace.write(
+        "consumer/orders.php",
+        "<?php\nHttp::get('https://external.example.test/status');\n",
+    );
+    workspace.commit("consumer", "test(fixtures): add an external request");
+    let report = workspace.analyze("main", &[], 0);
+    assert!(report.findings.is_empty());
+    assert!(report.unresolved_calls.is_empty());
+}
+
+// Callback response reads retain their source lines and DELETE arguments satisfy body contracts.
+#[test]
+fn laravel_callbacks_and_delete_bodies_reach_impact_analysis() {
+    let workspace = Workspace::with_contract(
+        "callback-delete",
+        &OPENAPI.replace("    post:", "    delete:"),
+    );
+    workspace.write(
+        "consumer/orders.php",
+        r#"<?php
+// UTF-8 evidence line: café
+collect($ids)->each(function ($id) {
+    $response = Http::get('https://api.example.test/orders');
+    $response->json('legacy');
+});
+$response->json('legacy');
+Http::delete('https://api.example.test/orders', ['currency' => 'USD']);
+Http::delete('https://api.example.test/orders', ['currency' => 42]);
+"#,
+    );
+    workspace.commit(
+        "consumer",
+        "test(fixtures): add callback and DELETE requests",
+    );
+    let report = workspace.analyze("changed", &["--no-cache"], 2);
+    assert!(report.unresolved_calls.is_empty());
+    assert_confirmed_finding(
+        &report,
+        |change| matches!(change, ContractChange::ResponseFieldRemoved { .. }),
+        "orders.php",
+        5,
+        "Response field: legacy",
+    );
+    assert_confirmed_finding(
+        &report,
+        |change| matches!(change, ContractChange::RequestFieldAddedRequired { field_path, .. } if field_path == "currency"),
+        "orders.php",
+        9,
+        r#"Incompatible HTTP body argument "currency""#,
+    );
 }
 
 // Report incomplete PHP extraction while retaining earlier complete statements.

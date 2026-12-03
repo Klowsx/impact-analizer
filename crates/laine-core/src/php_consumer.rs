@@ -10,8 +10,7 @@ use crate::laravel::{
 use crate::model::HttpMethod;
 use crate::request::{Argument, ArgumentType, HttpRequestEvidence, RequestSection};
 use crate::url::{
-    is_absolute_http_url, resolve_custom_client_url, resolve_http_service_url,
-    resolve_url_with_base,
+    is_absolute_http_url, matching_http_url, resolve_custom_client_url, resolve_url_with_base,
 };
 
 /// URL values and deferred environment lookups keyed by Laravel's dotted config paths.
@@ -81,6 +80,7 @@ impl PhpFileExtraction {
 const DYNAMIC_URL: &str = "dynamic URL expression cannot be resolved statically";
 const UNMAPPED_ENV: &str = "unmapped environment variable (configure under [env] in laine.toml)";
 const UNMAPPED_CONFIG: &str = "unmapped PHP config value (configure under [env] in laine.toml)";
+const MISSING_BASE: &str = "relative URL on HTTP client without static base_url";
 const MAX_NESTING: usize = 96;
 
 #[derive(Debug)]
@@ -186,9 +186,9 @@ fn clean_source(source: &str) -> String {
             i += 1;
         }
     }
-    let masked = String::from_utf8(masked).expect("masked spans preserve UTF-8");
-    String::from_utf8(strip_php_comments_preserving_lines(&masked))
-        .expect("PHP comment stripping preserves UTF-8")
+    let masked = String::from_utf8_lossy(&masked);
+    let stripped = strip_php_comments_preserving_lines(&masked);
+    String::from_utf8_lossy(&stripped).into_owned()
 }
 
 // Preserve all original line offsets within masked spans.
@@ -771,8 +771,12 @@ fn collect_config_values(
         }
     } else {
         match eval_url(value, &Bindings::new(), ctx) {
-            Ok(url) if is_absolute_http_url(&url) || url.starts_with('/') => {
-                result.insert(key.to_owned(), url);
+            Ok(url) => {
+                if let Some(url) =
+                    matching_http_url(&url).or_else(|| config_route_prefix(key, &url))
+                {
+                    result.insert(key.to_owned(), url);
+                }
             }
             Err(UNMAPPED_ENV) => {
                 if let Some((name, _)) = env_lookup(value) {
@@ -783,6 +787,47 @@ fn collect_config_values(
             _ => {}
         }
     }
+}
+
+// Keep simple route prefixes while excluding filesystem roots, filenames, and regex syntax.
+fn config_route_prefix(key: &str, value: &str) -> Option<String> {
+    let name = key.rsplit('.').next()?.to_ascii_lowercase();
+    if !matches!(
+        name.as_str(),
+        "url" | "base_url" | "base_uri" | "prefix" | "path_prefix" | "route_prefix" | "url_prefix"
+    ) {
+        return None;
+    }
+    let path = value.split(['?', '#']).next()?.trim();
+    let segments = path.strip_prefix('/')?.trim_end_matches('/');
+    let root = segments.split('/').next()?;
+    if path.contains("//")
+        || matches!(
+            root,
+            "bin"
+                | "dev"
+                | "etc"
+                | "home"
+                | "mnt"
+                | "opt"
+                | "proc"
+                | "root"
+                | "run"
+                | "srv"
+                | "sys"
+                | "tmp"
+                | "usr"
+                | "var"
+                | "Users"
+                | "Volumes"
+        )
+    {
+        return None;
+    }
+    segments
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_'))
+        .then(|| path.to_owned())
 }
 
 // Classify a PHP literal, retaining its type without storing the value.
@@ -858,19 +903,19 @@ fn array_index(key: &[Token<'_>]) -> Option<String> {
     (value == text).then_some(text)
 }
 
-// Record a request section's shape and the types of any named members.
-fn request_section(value: &[Token<'_>], headers: bool, named: bool) -> RequestSection {
+// Record JSON shape for bodies and wire value types for query or header members.
+fn request_section(value: &[Token<'_>], wire: bool, headers: bool) -> RequestSection {
     let mut section = RequestSection::absent();
     let Some(first) = value.first() else {
         return RequestSection::default();
     };
     let kind = argument_type(value);
     section.root = Some(Argument::new(first.line, kind));
-    section.complete = kind.is_some() && (!named || array(value).is_some());
+    section.complete = kind.is_some() && (!wire || array(value).is_some());
     if let Some(entries) = array(value)
-        && (named || kind != Some(ArgumentType::Array))
+        && (wire || kind != Some(ArgumentType::Array))
     {
-        collect_request_fields(&mut section, entries, "", headers);
+        collect_request_fields(&mut section, entries, "", wire, headers);
     }
     section
 }
@@ -880,6 +925,7 @@ fn collect_request_fields(
     section: &mut RequestSection,
     entries: &[Token<'_>],
     parent: &str,
+    wire: bool,
     headers: bool,
 ) {
     for (index, entry) in parts(entries, ",")
@@ -911,14 +957,40 @@ fn collect_request_fields(
         };
         let kind = argument_type(value);
         remove_descendants(&mut section.fields, &path);
-        section
-            .fields
-            .insert(path.clone(), Argument::new(first.line, kind));
-        if kind == Some(ArgumentType::Object)
+        let argument = if wire {
+            wire_argument(value, first.line, kind)
+        } else {
+            Argument::new(first.line, kind)
+        };
+        section.fields.insert(path.clone(), argument);
+        if !wire
+            && kind == Some(ArgumentType::Object)
             && let Some(children) = array(value)
         {
-            collect_request_fields(section, children, &path, false);
+            collect_request_fields(section, children, &path, false, false);
         }
+    }
+}
+
+// Classify scalar wire values without storing their original text.
+fn wire_argument(tokens: &[Token<'_>], line: usize, kind: Option<ArgumentType>) -> Argument {
+    match kind {
+        Some(ArgumentType::String) => literal(tokens).map_or_else(
+            || Argument::new(line, None),
+            |value| Argument::wire_text(line, &value),
+        ),
+        // All integer spellings produce the same set of wire types.
+        Some(ArgumentType::Integer) => Argument::wire_text(line, "0"),
+        Some(ArgumentType::Number) => {
+            let value = tokens
+                .iter()
+                .map(|token| token.text)
+                .collect::<String>()
+                .replace('_', "");
+            Argument::wire_text(line, &value)
+        }
+        Some(ArgumentType::Boolean) => Argument::wire_text(line, tokens[0].text),
+        _ => Argument::new(line, None),
     }
 }
 
@@ -984,7 +1056,7 @@ fn apply_options(request: &mut HttpRequestEvidence, tokens: &[Token<'_>]) {
         };
         match option.as_str() {
             "json" => request.body = request_section(value, false, false),
-            "query" => merge_section(&mut request.query, request_section(value, false, true)),
+            "query" => merge_section(&mut request.query, request_section(value, true, false)),
             "headers" => merge_section(&mut request.headers, request_section(value, true, true)),
             "body" | "form_params" | "multipart" => opaque_body = true,
             _ => {}
@@ -1164,6 +1236,13 @@ impl<'a> Extractor<'a, '_> {
         }
         let mut offset = 0;
         while offset < tokens.len() {
+            if let Some(body) = tokens[offset].group("{") {
+                let head = &tokens[..offset];
+                let mut locals = expression_block_bindings(head, bindings);
+                self.visit_block(body, &mut locals, &Bindings::new());
+                offset += 1;
+                continue;
+            }
             let (count, mut value) = self.scan_chain(&tokens[offset..], bindings);
             if let Value::Response(response) = &mut value
                 && let Some(line) = response.read_line.take()
@@ -1353,8 +1432,16 @@ impl<'a> Extractor<'a, '_> {
                 });
             root.trim_start_matches(['$', '\\'])
                 .eq_ignore_ascii_case(receiver.trim_start_matches(['$', '\\']))
-                && method.is_none_or(|method| {
-                    member.is_some_and(|member| member.eq_ignore_ascii_case(method))
+                && member.map_or(method.is_none(), |member| {
+                    method.map_or_else(
+                        || {
+                            HttpMethod::parse(member).is_some()
+                                || ["request", "send", "fetch"]
+                                    .iter()
+                                    .any(|name| member.eq_ignore_ascii_case(name))
+                        },
+                        |method| member.eq_ignore_ascii_case(method),
+                    )
                 })
         })
     }
@@ -1382,7 +1469,7 @@ impl<'a> Extractor<'a, '_> {
             match name.as_str() {
                 "base_uri" => client.base = Some(eval_url(value, bindings, self.ctx)),
                 "headers" => client.headers = request_section(value, true, true),
-                "query" => client.query = request_section(value, false, true),
+                "query" => client.query = request_section(value, true, false),
                 _ => {}
             }
         }
@@ -1408,7 +1495,7 @@ impl<'a> Extractor<'a, '_> {
                     merge_section(&mut client.headers, request_section(first, true, true))
                 }
                 "withqueryparameters" => {
-                    merge_section(&mut client.query, request_section(first, false, true))
+                    merge_section(&mut client.query, request_section(first, true, false))
                 }
                 "withtoken" => {
                     client.headers.fields.insert(
@@ -1445,7 +1532,7 @@ impl<'a> Extractor<'a, '_> {
         let explicit = match client.target {
             ClientTarget::Laravel => method_name == "send",
             ClientTarget::Guzzle => matches!(method_name, "request" | "requestasync"),
-            ClientTarget::Custom(_) => method_name == "request",
+            ClientTarget::Custom(_) => matches!(method_name, "request" | "send"),
         };
         if explicit {
             let method = args
@@ -1469,6 +1556,9 @@ impl<'a> Extractor<'a, '_> {
         if let Some(method) = HttpMethod::parse(name) {
             return self.emit_call(client, Some(method), line, args, bindings, false);
         }
+        if matches!(client.target, ClientTarget::Custom(_)) {
+            return self.emit_call(client, custom_http_method(args), line, args, bindings, true);
+        }
         Value::Unknown
     }
 
@@ -1480,7 +1570,7 @@ impl<'a> Extractor<'a, '_> {
         line: usize,
         args: &[&[Token<'_>]],
         bindings: &Bindings<'a>,
-        explicit_method: bool,
+        uses_options: bool,
     ) -> Value<'a> {
         let Some(method) = method else {
             return self.unresolved(line, "dynamic or unsupported HTTP method");
@@ -1497,18 +1587,20 @@ impl<'a> Extractor<'a, '_> {
                 custom.path_prefix.as_deref(),
                 self.ctx.services,
             ),
-            _ => match &client.base {
-                Some(base) => resolve_url_with_base(
-                    &raw_url,
-                    base.as_deref().map_err(|error| *error),
-                    self.ctx.services,
-                ),
-                None => resolve_http_service_url(&raw_url, self.ctx.services),
-            },
+            _ => {
+                let base = client.base.as_ref().map_or(Err(MISSING_BASE), |base| {
+                    let base = base.as_deref().map_err(|error| *error)?;
+                    matching_http_url(base)
+                        .is_some()
+                        .then_some(base)
+                        .ok_or(MISSING_BASE)
+                });
+                resolve_url_with_base(&raw_url, base, self.ctx.services)
+            }
         };
         let endpoint = match endpoint {
             Ok(Some(endpoint)) => endpoint,
-            Ok(None) => return self.unresolved(line, "URL does not match a configured service"),
+            Ok(None) => return Value::Unknown,
             Err(reason) => return self.unresolved(line, reason),
         };
         let guzzle = matches!(client.target, ClientTarget::Guzzle);
@@ -1518,25 +1610,22 @@ impl<'a> Extractor<'a, '_> {
             headers: client.headers,
         };
         if let Some(data) = args.get(1).filter(|arg| !arg.is_empty()) {
-            if guzzle || explicit_method {
+            if guzzle || uses_options {
                 apply_options(&mut request, data);
+            } else if matches!(method, HttpMethod::Get | HttpMethod::Head) {
+                merge_section(&mut request.query, request_section(data, true, false));
             } else if matches!(
                 method,
-                HttpMethod::Get | HttpMethod::Head | HttpMethod::Delete
-            ) {
-                merge_section(&mut request.query, request_section(data, false, true));
-            } else if matches!(
-                method,
-                HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
+                HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
             ) {
                 request.body = request_section(data, false, false);
             }
         }
         if client.opaque_body
-            && (explicit_method
+            && (uses_options
                 || matches!(
                     method,
-                    HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch
+                    HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
                 ))
         {
             request.body = RequestSection::default();
@@ -1599,12 +1688,52 @@ impl<'a> Extractor<'a, '_> {
     // Retrieve the original source line for display evidence.
     fn snippet(&self, line: usize) -> String {
         self.lines
-            .get(line - 1)
+            .get(line.saturating_sub(1))
             .copied()
             .unwrap_or_default()
             .trim()
             .to_owned()
     }
+}
+
+// Give closures their own locals and copy only captured variables and instance properties.
+fn expression_block_bindings<'a>(head: &[Token<'_>], bindings: &Bindings<'a>) -> Bindings<'a> {
+    if !is_function_header(head) {
+        return bindings.clone();
+    }
+    let captures = head.windows(2).find_map(|pair| {
+        pair[0]
+            .text
+            .eq_ignore_ascii_case("use")
+            .then(|| pair[1].group("("))
+            .flatten()
+    });
+    bindings
+        .iter()
+        .filter(|(key, _)| {
+            key.starts_with("$this->")
+                || captures.is_some_and(|tokens| tokens.iter().any(|token| token.text == *key))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+// Read the last explicit method option or use GET for URL-first custom wrappers.
+fn custom_http_method(args: &[&[Token<'_>]]) -> Option<HttpMethod> {
+    let Some(entries) = args.get(1).and_then(|arg| array(arg)) else {
+        return Some(HttpMethod::Get);
+    };
+    let mut method = Some(HttpMethod::Get);
+    for entry in options(entries) {
+        match entry {
+            Some((key, value)) if key == "method" => {
+                method = literal(value).and_then(|verb| HttpMethod::parse(&verb));
+            }
+            None => method = None,
+            _ => {}
+        }
+    }
+    method
 }
 
 // Compare the first token to a case-insensitive PHP keyword.
@@ -1772,16 +1901,17 @@ Http::options('https://api.example.test/v1/orders');
         );
         assert_eq!(
             facts.calls[0].request.query.fields["active"].types,
-            [Boolean]
+            [String, Boolean]
         );
         assert_eq!(
             facts.calls[1].request.query.fields["region"].types,
             [String]
         );
         assert_eq!(
-            facts.calls[2].request.query.fields["dryRun"].types,
+            facts.calls[2].request.body.fields["dryRun"].types,
             [Boolean]
         );
+        assert!(facts.calls[2].request.query.fields.is_empty());
         let body = &facts.calls[3].request.body;
         assert!(body.complete);
         assert_eq!(body.root, Some(Argument::new(5, Some(Object))));
@@ -1809,6 +1939,90 @@ Http::options('https://api.example.test/v1/orders');
         );
     }
 
+    // Query and header scalars accept each compatible wire interpretation.
+    #[test]
+    fn classifies_request_scalars_as_wire_text() {
+        use crate::request::ArgumentCompatibility::Compatible;
+        let facts = extract(
+            r#"<?php
+Http::withHeaders(['X-Revision' => '42', 'X-Count' => 42])
+    ->get('https://api.example.test/v1/orders', [
+        'page' => '42', 'region' => 42, 'ratio' => -1.5, 'opaque' => "$value",
+    ]);
+"#,
+        );
+        let request = &facts.calls[0].request;
+        for (section, field, kind) in [
+            (&request.query, "page", "integer"),
+            (&request.query, "region", "string"),
+            (&request.query, "ratio", "number"),
+            (&request.headers, "x-revision", "integer"),
+            (&request.headers, "x-count", "string"),
+        ] {
+            assert_eq!(section.compare(Some(field), true, kind, 2), Compatible);
+        }
+        assert!(request.query.fields["opaque"].types.is_empty());
+    }
+
+    // Static external requests are ignored even when a client has a dynamic base.
+    #[test]
+    fn ignores_static_external_urls_and_reports_relative_urls_without_a_base() {
+        let facts = extract(
+            r#"<?php
+Http::get('https://external.example.test/status');
+Http::baseUrl('https://external.example.test')->get('/status');
+Http::baseUrl(env('MISSING'))->get('https://external.example.test/status');
+Http::get('/orders');
+Http::get($dynamic);
+Http::baseUrl(env('MISSING'))->get('/orders');
+Http::baseUrl('/v1')->get('/orders');
+"#,
+        );
+        assert!(facts.calls.is_empty());
+        assert_eq!(
+            facts
+                .unresolved_calls
+                .iter()
+                .map(|call| (call.line, call.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (5, MISSING_BASE),
+                (6, DYNAMIC_URL),
+                (7, UNMAPPED_ENV),
+                (8, MISSING_BASE)
+            ]
+        );
+    }
+
+    // Config facts keep a matching origin and route prefix while dropping private data.
+    #[test]
+    fn sanitizes_php_config_urls_and_route_prefixes() {
+        let facts = extract_php_config_file(
+            "config/services.php",
+            r#"<?php return [
+    'api' => ['url' => 'https://user:PRIVATE_PASSWORD@api.example.test/v1?token=PRIVATE_QUERY#PRIVATE_FRAGMENT'],
+    'prefix' => '/api/v1?token=PRIVATE_ROUTE#PRIVATE_FRAGMENT',
+    'secret' => 'PRIVATE_VALUE',
+    'storage_path' => '/workspace/PRIVATE_PATH',
+    'disk' => ['url' => '/var/lib/PRIVATE_PATH'],
+    'regex' => ['prefix' => '/^PRIVATE_REGEX$/'],
+    'description' => ['prefix' => '/PRIVATE  DESCRIPTION'],
+    'network' => ['url' => '//example.test/PRIVATE_NETWORK'],
+];"#,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            facts,
+            BTreeMap::from([
+                (
+                    "services.api.url".into(),
+                    "https://api.example.test/v1".into()
+                ),
+                ("services.prefix".into(), "/api/v1".into()),
+            ])
+        );
+    }
+
     // Pending requests retain fluent settings across assignments and are reusable.
     #[test]
     fn tracks_pending_requests_and_laravel_send_options() {
@@ -1824,9 +2038,10 @@ $request->get('/orders?sort=desc', ['limit' => 4]);
 $request->send('POST', '/orders', ['json' => ['status' => 'new'], 'query' => ['source' => 'api']]);
 Facade::baseUrl('https://api.example.test/v1')->asForm()->post('/form', ['password' => 'private']);
 Facade::baseUrl('https://api.example.test/v1')->asMultipart()->put('/upload', $file);
+Facade::baseUrl('https://api.example.test/v1')->asForm()->delete('/form', ['reason' => 'duplicate']);
 "#,
         );
-        assert_eq!(facts.calls.len(), 4);
+        assert_eq!(facts.calls.len(), 5);
         assert!(facts.unresolved_calls.is_empty());
         let list = &facts.calls[0].request;
         assert_eq!(
@@ -1858,6 +2073,7 @@ Facade::baseUrl('https://api.example.test/v1')->asMultipart()->put('/upload', $f
                 .iter()
                 .all(|call| !call.request.body.complete && call.request.body.fields.is_empty())
         );
+        assert!(facts.calls[4].request.query.fields.is_empty());
     }
 
     // Config and environment sources resolve in their documented precedence order.
@@ -2189,6 +2405,99 @@ Http::get($unknownUrl);
                 DYNAMIC_URL
             ]
         );
+    }
+
+    // Explicit custom wrappers accept PHP and dotted callees with optional HTTP methods.
+    #[test]
+    fn resolves_configured_non_verb_client_methods() {
+        for callee in ["apiClient.fetch", "apiClient->fetch", "ApiClient::call"] {
+            let client = CustomClientConfig {
+                consumer_service: None,
+                callee: callee.into(),
+                target_service: "billing".into(),
+                path_prefix: None,
+            };
+            let wrapper = if callee == "ApiClient::call" {
+                "ApiClient::call"
+            } else {
+                "$apiClient->fetch"
+            };
+            let output = extract_php_file(
+                "consumer.php",
+                &format!(
+                    "<?php {wrapper}('/customers/1'); {wrapper}('/customers/2', ['method' => 'POST']); {wrapper}('/customers/3', ['method' => $verb]);"
+                ),
+                PhpExtractContext {
+                    services: &[],
+                    clients: &[client],
+                    env: &BTreeMap::new(),
+                    config_values: &PhpConfigMap::new(),
+                },
+            );
+            assert_eq!(
+                output
+                    .calls
+                    .iter()
+                    .map(|call| (call.method, call.normalized_path.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    (HttpMethod::Get, "/customers/1"),
+                    (HttpMethod::Post, "/customers/2")
+                ]
+            );
+            assert_eq!(output.unresolved_calls.len(), 1);
+            assert_eq!(
+                output.unresolved_calls[0].reason,
+                "dynamic or unsupported HTTP method"
+            );
+        }
+    }
+
+    // Response assignments inside callback arguments remain usable only in the callback.
+    #[test]
+    fn tracks_response_bindings_in_closure_arguments() {
+        let facts = extract(
+            r#"<?php
+$base = 'https://api.example.test/v1';
+$outside = Http::get($base . '/outside');
+collect($ids)->each(function ($id) use ($base) {
+    $local = Http::get($base . '/customers/' . $id);
+    $local->json('fullName');
+    $outside->json('uncaptured');
+});
+$local->json('outOfScope');
+$outside->json('retained');
+"#,
+        );
+        assert!(facts.unresolved_calls.is_empty());
+        assert_eq!(
+            facts
+                .field_reads
+                .iter()
+                .map(|read| (read.normalized_path.as_str(), read.field_path.as_str()))
+                .collect::<Vec<_>>(),
+            [("/customers/:id", "fullName"), ("/outside", "retained")]
+        );
+    }
+
+    // Source snippets tolerate zero and out-of-range line numbers.
+    #[test]
+    fn indexes_snippets_without_underflow() {
+        let extractor = Extractor {
+            ctx: PhpExtractContext {
+                services: &[],
+                clients: &[],
+                env: &BTreeMap::new(),
+                config_values: &PhpConfigMap::new(),
+            },
+            lines: vec!["  first line  "],
+            aliases: BTreeMap::new(),
+            reads: BTreeSet::new(),
+            result: PhpFileExtraction::default(),
+        };
+        assert_eq!(extractor.snippet(0), "first line");
+        assert_eq!(extractor.snippet(1), "first line");
+        assert_eq!(extractor.snippet(2), "");
     }
 
     // Attribute groups, comments, and opaque PHP strings leave evidence lines intact.

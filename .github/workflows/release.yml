@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0; defaults to current ref name)"
+        description: "Release tag to build and publish (e.g. v0.2.0; defaults to current ref name)"
         required: false
         default: ""
 

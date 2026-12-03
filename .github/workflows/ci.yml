@@ -66,7 +66,7 @@ jobs:
             --base main --head main --format json > compatible.json
           jq -e '.target_repo == "customer-service" and (.findings | length == 0)' compatible.json
 
-          for format in terminal json markdown; do
+          for format in terminal json markdown sarif; do
             status=0
             laine analyze --config "$config" --repo customer-service \
               --base main --head feature/split-customer-name --format "$format" > "impact.$format" || status=$?
@@ -76,6 +76,7 @@ jobs:
             fi
           done
           jq -e '.target_repo == "customer-service" and (.findings | length > 0)' impact.json
+          jq -e '.version == "2.1.0" and (.runs[0].results | length > 0)' impact.sarif
           grep -Fq 'RESULT:' impact.terminal
           grep -Fq '## Laine Impact Analysis' impact.markdown
 

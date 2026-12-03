@@ -1,7 +1,7 @@
 # Laine Intermediate Representation (IR) & JSON Report Specification
 
 - **Schema Version:** `1`
-- **Status:** Stable (`v0.1.0`)
+- **Status:** Stable through Laine `v0.2.0`
 - **Authoritative Rust Definitions:** [`crates/laine-core/src/model.rs`](../crates/laine-core/src/model.rs), [`crates/laine-core/src/graph.rs`](../crates/laine-core/src/graph.rs), [`crates/laine-core/src/impact.rs`](../crates/laine-core/src/impact.rs)
 
 ---
@@ -13,11 +13,13 @@ Laine decouples language- and framework-specific static extractors from impact a
 1. **Multi-Language Intermediate Representation (IR) & Dependency Graph:** Normalized endpoints, contract changes, HTTP consumer calls, field reads, and unresolved dynamic calls ingested into a directed `petgraph::DiGraph`.
 2. **Versioned JSON Report (`AnalysisReport`, `schema_version: 1`):** Byte-for-byte deterministic structured output consumed by CI gates, Pull Request bots, golden tests, and downstream tooling.
 
+Laine 0.2.0 retains JSON `schema_version: 1` for `analyze`, `check`, and `simulate`. A simulation runs the same impact engine against a hypothetical change and its selected producer revision. The read-only MCP tool `laine_simulate_change` returns the same report structure.
+
 ---
 
 ## 2. Multi-Language IR & Graph Model
 
-All producer extractors (OpenAPI 3.0/3.1, Express, Laravel, FastAPI, Flask) and consumer extractors (TypeScript/JavaScript/Vue SFC, Python `requests`/`httpx`) normalize their findings into the same language-agnostic graph primitives before impact analysis runs.
+All producer extractors (OpenAPI 3.0/3.1, Express, Fastify, Laravel, FastAPI, Flask) and consumer extractors (TypeScript/JavaScript/Vue SFC, Python `requests`/`httpx`, Laravel `Http` and Guzzle) normalize their findings into the same language-agnostic graph primitives before impact analysis runs. Fastify code-first contracts from TypeBox, Zod, and JSON Schema use the same endpoint and field primitives as OpenAPI. Services can share a Git checkout and select their source files with `subdir` and `include`.
 
 ### 2.1 Path Normalization & Canonical Route Keys
 
@@ -389,7 +391,7 @@ Laine strictly separates **how sure we are** (`Confidence`) from **how severe th
 | `1` | **Configuration or Runtime Error** | Invalid `laine.toml`, missing service or Git revision, malformed OpenAPI spec, unreadable repository, or I/O error. |
 | `64` | **Invalid Command Usage** | An analysis flag is invalid or a required argument is missing. |
 
-In JSON mode, `analyze` and `check` write an error document on stdout for exit codes `1` and `64`. It has `schema_version`, `status: "error"`, `exit_code`, and `diagnostics`. Each diagnostic has a stable `code` and `remediation` plus a human-readable `message`. A completed analysis has the report fields above and an exit code of `0` or `2`.
+In JSON mode, `analyze`, `check`, and `simulate` write an error document on stdout for exit codes `1` and `64`. It has `schema_version`, `status: "error"`, `exit_code`, and `diagnostics`. Each diagnostic has a stable `code` and `remediation` plus a human-readable `message`. A completed analysis has the report fields above and an exit code of `0` or `2`.
 
 Policy behavior is controlled via the optional `[policy]` table in `laine.toml`:
 - `fail_on` (`"low"` | `"medium"` | `"high"` | `"critical"`, default `"low"`): Minimum finding `Severity` that triggers exit code `2`.
@@ -420,3 +422,11 @@ Laine enforces strict reproducibility for identical Git snapshots, workspace, `l
 `laine workspace validate --format json` returns `schema_version: 1`, `valid`, `strict`, `exit_code`, aggregate counts in `summary`, and per-target results in `workspaces`. Each entry includes `config_path`, an optional registered `workspace` name, `valid`, `services_checked`, `errors`, `warnings`, and `issues`. Each issue has `severity` (`ERROR` or `WARNING`), `code`, `message`, `remediation`, and optional `service` and `field`.
 
 Validation exits `0` if the selected workspaces pass and `1` if any fail. With `--strict`, warnings also cause failure and retain their `WARNING` severity. Invalid arguments produce a `CliErrorReport` with exit code `64`.
+
+## 9. SARIF 2.1.0 Output
+
+`laine analyze`, `laine check`, and `laine simulate` accept `--format sarif`. The output uses the SARIF 2.1.0 schema and records the Laine release in `runs[].tool.driver.version`. JSON consumers can continue using `--format json` for the version 1 IR report.
+
+Results use stable `laine/…` rule IDs and `partialFingerprints["laine/v1"]`. Critical and high findings map to `error`, medium to `warning`, and low to `note`. Unresolved HTTP calls use `laine/unresolved-http-call` at `note` level or `warning` when they block policy. Locations use checkout-relative POSIX URIs and one-based coordinates where source evidence is available. Related locations reference comparison revisions and direct consumers. Cross-repository consumer URIs carry the service name as a prefix.
+
+Successful analysis writes SARIF to stdout and exits `0` or `2` according to policy. Runtime and argument errors write diagnostics to stderr and leave stdout empty. Use `--no-snippets` to omit source text for shared reports.

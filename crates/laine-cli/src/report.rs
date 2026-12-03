@@ -13,6 +13,7 @@ use laine_core::validate::{
 use laine_core::workspace::resolve_context_from_cwd;
 
 use crate::engine::check_workspace_routes;
+pub use crate::sarif::render_sarif;
 
 /// Classify runtime failures without exposing paths or raw input in their messages.
 pub fn classify_laine_error(
@@ -810,8 +811,8 @@ fn describe_policy(report: &AnalysisReport) -> String {
     )
 }
 
-// Formatea solo las coordenadas verificadas y conserva el pointer cuando está disponible.
-fn producer_location(evidence: &ProducerEvidence) -> String {
+// Format verified producer coordinates and the JSON pointer, when available.
+pub(crate) fn producer_location(evidence: &ProducerEvidence) -> String {
     let mut location = format!("{}/{}", evidence.repo, evidence.file);
     if let Some(line) = evidence.line {
         let _ = write!(location, ":{line}");
@@ -876,8 +877,8 @@ fn describe_extraction_diagnostic(diagnostic: &ExtractionDiagnostic) -> String {
     )
 }
 
-// Describe cada cambio con el mismo formato para terminal y Markdown.
-fn describe_change(change: &ContractChange) -> String {
+// Describe a contract change consistently in each human-readable report.
+pub(crate) fn describe_change(change: &ContractChange) -> String {
     match change {
         ContractChange::EndpointRemoved { .. } => "Removed endpoint".to_string(),
         ContractChange::ResponseFieldRemoved {
@@ -940,7 +941,8 @@ fn describe_change(change: &ContractChange) -> String {
     }
 }
 
-fn severity_label(severity: Severity) -> &'static str {
+// Return the severity label used in reports.
+pub(crate) fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::Low => "LOW",
         Severity::Medium => "MEDIUM",
@@ -949,7 +951,8 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-fn confidence_label(confidence: Confidence) -> &'static str {
+// Return the confidence label used in reports.
+pub(crate) fn confidence_label(confidence: Confidence) -> &'static str {
     match confidence {
         Confidence::Unknown => "UNKNOWN",
         Confidence::Possible => "POSSIBLE",
@@ -966,7 +969,8 @@ fn escape_inline_code(raw: &str) -> String {
     raw.replace('`', "'").replace(['\r', '\n'], " ")
 }
 
-fn short_sha(rev: &str) -> &str {
+// Abbreviate hexadecimal revisions while preserving named snapshots.
+pub(crate) fn short_sha(rev: &str) -> &str {
     if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         rev.get(..7).unwrap_or(rev)
     } else {

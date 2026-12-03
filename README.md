@@ -18,7 +18,7 @@ flowchart LR
 
     subgraph PRODUCERS["Producer Extractors"]
         OAS["OpenAPI 3.0 / 3.1\n(YAML / JSON)"]
-        EXP["Express Routes\n(laine-ts / oxc)"]
+        EXP["Express & Fastify Routes\n(laine-ts / oxc)"]
         LAR["Laravel PHP Routes\n(laine-core::laravel)"]
         PYR["FastAPI & Flask Routes\n(laine-py)"]
     end
@@ -26,12 +26,13 @@ flowchart LR
     subgraph CONSUMERS["Consumer Extractors"]
         TSC["TS / JS / Vue SFC\nfetch, axios, [[clients]]\n(laine-ts / oxc)"]
         PYC["Python .py\nrequests, httpx, [[clients]]\n(laine-py)"]
+        PHC["PHP .php\nLaravel Http, Guzzle\n(laine-core)"]
     end
 
     PRODUCERS --> GRAPH["DependencyGraph\n(petgraph + SQLite cache)"]
     CONSUMERS --> GRAPH
     GRAPH --> ENGINE["Impact & Policy Engine\n(Direct, Indirect BFS, Discrepancies)"]
-    ENGINE --> OUT["Terminal | JSON v1 | Markdown\nExit codes: 0 / 2 / 1"]
+    ENGINE --> OUT["Terminal | JSON v1 | Markdown | SARIF\nExit codes: 0 / 2 / 1"]
 ```
 
 ---
@@ -42,10 +43,12 @@ flowchart LR
 |---|---|---|---|
 | **Producer** | OpenAPI 3.0 / 3.1 (YAML & JSON) | **Any backend language** (Go, Java, Rust, .NET, Node, Python, PHP, ...) | Endpoint removals, 2xx response field removals & type changes, newly required or type-changed JSON request fields, newly required `query`/`header`/`path`/`cookie` parameters |
 | **Producer** | TypeScript / JavaScript | **Express** (`app.<method>`, `router.<method>`, `router.route().get()`, `app.use('/prefix', router)`) | Code-defined HTTP endpoints + OpenAPI-vs-code discrepancy detection |
+| **Producer** | TypeScript / JavaScript | **Fastify** (route shorthands, `fastify.route`, plugin registration with prefixes) | Code-defined endpoints and code-first request/response contracts from TypeBox, Zod, and inline JSON Schema |
 | **Producer** | PHP | **Laravel** (`routes/api.php`, `routes/web.php`, `Route::prefix`, `Route::group`, `Route::match`, `Route::any`) | Code-defined HTTP endpoints + OpenAPI-vs-code discrepancy detection |
 | **Producer** | Python | **FastAPI** (`@app.<method>`, `@router.api_route`, `APIRouter`, `include_router`) & **Flask** (`@app.route`, `Blueprint`, `register_blueprint`) | Code-defined HTTP endpoints + OpenAPI-vs-code discrepancy detection |
 | **Consumer** | TypeScript / JavaScript / Vue SFC (`.vue`) | `fetch`, `axios`, `axios.create({ baseURL })`, custom wrappers (`[[clients]]` like `$fetch`, `getClient().fetch`, `apiClient`), React Query / SWR / Nuxt `useAsyncData` / Vue `ref` | Endpoint calls, intra-file & **cross-file interprocedural dataflow** (`service.js -> hook/store -> Component.jsx/.vue`, JSX props, Vue `<template>`, `tsconfig`/`jsconfig` aliases), function return types (`Promise<T>`), Zod runtime schemas (`z.object`, `z.infer`), generic response types (`LIKELY`), dynamic URLs (`UNKNOWN`) |
 | **Consumer** | Python (`.py`) | `requests`, `requests.Session`, `httpx`, `httpx.Client` / `httpx.AsyncClient(base_url=...)`, custom wrappers (`[[clients]]`) | Endpoint calls, `os.getenv` / `os.environ` resolution, f-string URLs, `.json()` dict subscripts (`customer["fullName"]`), `.get()` / `.pop()`, list indexing, dynamic URLs (`UNKNOWN`) |
+| **Consumer** | PHP (`.php`) | Laravel `Http` facade and Guzzle | Endpoint calls, configured base URLs, request fields and parameters, and reads from decoded JSON responses |
 
 ---
 
@@ -54,14 +57,17 @@ flowchart LR
 ### Build or Install
 
 ```bash
-# Build from source (Rust 1.98.0+ / Edition 2024)
+# Install the v0.2.0 release from source (Rust 1.98.0+)
+cargo install --locked --git https://github.com/Klowsx/impact-analizer --tag v0.2.0 laine-cli
+
+# Or install from a local checkout
 cargo install --locked --path crates/laine-cli
 
 # Or run directly in this workspace
 cargo run -p laine-cli -- --help
 ```
 
-When a release is available, you can download a prebuilt single-file binary for Linux (`x86_64`), macOS (`aarch64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/Klowsx/impact-analizer/releases).
+Prebuilt binaries and their SHA-256 checksums are available for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) on the [v0.2.0 release page](https://github.com/Klowsx/impact-analizer/releases/tag/v0.2.0) once the release is published.
 
 ### Try the Reproducible 4-Repository Demo
 
@@ -103,6 +109,18 @@ laine analyze \
   --format markdown
 ```
 
+### Simulate a Contract Change
+
+Use the demo workspace to predict which consumers would be affected by a proposed change before editing the producer. The simulation reads the producer at `HEAD` by default and applies the workspace's impact policy.
+
+```bash
+laine simulate --config ./fixtures/demo-workspace/laine.toml \
+  --service customer-service --method GET --path '/customers/:id' \
+  --change remove-response-field --field fullName --format json
+```
+
+Use `laine simulate --help` for endpoint removal, response field type and optionality changes, and required request fields or parameters. On an MCP client connected to `laine mcp`, call the read-only `laine_simulate_change` tool with `service`, `method`, `path`, `change`, and the fields for the selected change. The example above uses `{"service":"customer-service","method":"GET","path":"/customers/:id","change":"remove-response-field","field":"fullName"}`.
+
 ### Initialize Your Own Workspace
 
 In CI or when stdin or stderr is redirected, pass `--select` or `--all` to `init --scan` and `workspace edit`.
@@ -140,7 +158,13 @@ laine repo add ./laravel-api --framework laravel --base-url https://api.internal
 laine index --config laine.toml
 ```
 
-`repo add` resolves its path from your current directory and saves the Git checkout root. It accepts a subdirectory of an existing checkout.
+`repo add` resolves its path from your current directory and saves the Git checkout root. In a monorepo, register each service with its own name and directory.
+
+```bash
+laine repo add ./monorepo --name customer-service --subdir apps/api \
+  --framework fastify --base-url http://customer-service
+laine repo add ./monorepo --name web-portal --subdir apps/web
+```
 
 When Git detects a rename of the configured OpenAPI file, `analyze` compares both names and cites the file in each revision. Stage a local rename so Git can detect it.
 
@@ -176,7 +200,7 @@ base_urls = [
 ]
 
 [services.routes]
-framework = "express"   # express | laravel | fastapi | flask
+framework = "express"   # express | fastify | laravel | fastapi | flask
 files = ["src/routes/customers.ts"]
 prefix = "/api"
 
@@ -193,6 +217,26 @@ callee = "getClient().fetch"
 consumer_service = "web-portal"
 target_service = "customer-service"
 path_prefix = "/api"
+```
+
+Services in a monorepo can share the same checkout `path`. Set `subdir` relative to the checkout root. Laine resolves `openapi` and `routes.files` relative to that service directory. Optional `include` globs are relative to the Git root and replace the default directory filter, so a service can also scan shared packages.
+
+```toml
+[[services]]
+name = "customer-service"
+path = "./monorepo"
+subdir = "apps/api"
+base_urls = ["http://customer-service"]
+
+[services.routes]
+framework = "fastify"
+files = ["src/routes.ts"]
+
+[[services]]
+name = "web-portal"
+path = "./monorepo"
+subdir = "apps/web"
+include = ["apps/web/**", "packages/customer-client/**"]
 ```
 
 `consumer_service` names the calling repository in `[[services]]`. The same callee can target
@@ -262,11 +306,8 @@ jobs:
           path = "./billing-service"
           TOML
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
       - name: Run Laine impact analysis
-        uses: Klowsx/impact-analizer@main
+        uses: Klowsx/impact-analizer@v0.2.0
         with:
           config: laine.toml
           repo: customer-service
@@ -274,7 +315,35 @@ jobs:
           head: ${{ github.event.pull_request.head.sha }}
           format: markdown
           comment-pr: "true"
-          laine-version: source
+          laine-version: v0.2.0
+```
+
+### Upload SARIF to GitHub Code Scanning
+
+`laine analyze`, `laine check`, and `laine simulate` accept `--format sarif` and emit deterministic SARIF 2.1.0. For example, run `laine check --format sarif --no-snippets > laine-report.sarif` from a registered producer. Reports are available on exit codes `0` and `2`. Runtime and usage errors go to stderr.
+
+For the workflow above, grant `security-events: write`, add `actions: read` for private repositories, and replace the analysis step with the two steps below. The upload runs even when Laine blocks the change with exit code `2`. [GitHub Code Scanning upload documentation](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file).
+
+```yaml
+      - name: Run Laine impact analysis
+        id: laine
+        uses: Klowsx/impact-analizer@v0.2.0
+        with:
+          config: laine.toml
+          repo: customer-service
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          format: sarif
+          comment-pr: "false"
+          laine-version: v0.2.0
+
+      - name: Upload Laine SARIF
+        if: ${{ !cancelled() && (steps.laine.outputs.exit-code == '0' || steps.laine.outputs.exit-code == '2') }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ steps.laine.outputs.report-path }}
+          checkout_path: ${{ github.workspace }}/customer-service
+          category: laine-impact
 ```
 
 ---
@@ -283,16 +352,16 @@ jobs:
 
 - **Batched Git object reads (`git cat-file --batch`):** Reading 182 source files from a real repository dropped from **15.5 s** (per-file `git show` spawning) to **840 ms** in unoptimized debug builds—an **18.5× speedup** before release optimizations.
 - **Parallel extraction & incremental caching:** `laine analyze` processes cache misses in batches of up to two consumer repositories using Rayon. File-level parallel passes use the same Rayon pool. SQLite reads and writes and report assembly run in configured service order. `laine index` precomputes the same snapshots one repository at a time. Snapshots are keyed by repository, revision (with a content fingerprint for mutable snapshots), configuration hash, and cache schema version.
-- **Byte-for-byte deterministic JSON:** All contract maps, findings, and consumer hits use ordered `BTreeMap` structures and explicit stable sorting with zero wall-clock fields inside `schema_version: 1` JSON output.
+- **Byte-for-byte deterministic JSON and SARIF:** Ordered collections and stable sorting make identical analyses reproducible. Neither format includes wall-clock timestamps or durations.
 
 ---
 
 ## Workspace Layout
 
-- [`crates/laine-core`](./crates/laine-core) — Domain model, normalized IR, `laine.toml` & policy engine, Git batch reader, OpenAPI diffing, Laravel PHP route scanner, `petgraph` dependency graph, SQLite cache, and impact engine.
-- [`crates/laine-ts`](./crates/laine-ts) — TypeScript, JavaScript, Vue SFC, and Express analyzer built on `oxc`.
+- [`crates/laine-core`](./crates/laine-core) — Domain model, normalized IR, `laine.toml` & policy engine, Git batch reader, OpenAPI diffing, PHP route and consumer scanners, `petgraph` dependency graph, SQLite cache, and impact engine.
+- [`crates/laine-ts`](./crates/laine-ts) — TypeScript, JavaScript, Vue SFC, Express, and Fastify analyzers built on `oxc`.
 - [`crates/laine-py`](./crates/laine-py) — Python FastAPI/Flask route extractor and `requests`/`httpx` consumer analyzer.
-- [`crates/laine-cli`](./crates/laine-cli) — `laine` binary (`init`, `workspace` including `validate`, `repo add`, `index`, `demo-setup`, `analyze`, `check`, and `consumers`) and terminal/JSON/Markdown reporters.
+- [`crates/laine-cli`](./crates/laine-cli) — `laine` binary, read-only MCP server, and terminal, JSON, Markdown, and SARIF reporters.
 
 ## AI Agent Skill
 

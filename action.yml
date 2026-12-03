@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "HEAD"
   format:
-    description: "Output report format: markdown, terminal, or json"
+    description: "Output report format: markdown, terminal, json, or sarif"
     required: false
     default: "markdown"
   comment-pr:
@@ -30,7 +30,7 @@ inputs:
     required: false
     default: "true"
   laine-version:
-    description: "Laine release tag to download (e.g. v0.1.0), or 'source' to use PATH / build from source with Cargo"
+    description: "Laine release tag to download (e.g. v0.2.0), or 'source' to use PATH / build from source with Cargo"
     required: false
     default: "source"
 
@@ -50,6 +50,7 @@ runs:
       shell: bash
       env:
         LAINE_VERSION: ${{ inputs.laine-version }}
+        LAINE_FORMAT: ${{ inputs.format }}
         ACTION_PATH: ${{ github.action_path }}
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
@@ -62,17 +63,18 @@ runs:
         fi
 
         if [ "${LAINE_VERSION}" = "source" ]; then
-          # Usa un binario preinstalado solo si soporta reportes sin descripciones.
+          # Reuse a preinstalled binary when it supports the requested report.
           if existing="$(command -v laine)" &&
              help_output="$("${existing}" analyze --help 2>/dev/null)" &&
-             [[ "${help_output}" == *"--no-snippets"* ]]; then
+             [[ "${help_output}" == *"--no-snippets"* ]] &&
+             { [[ "${LAINE_FORMAT}" != "sarif" ]] || [[ "${help_output}" == *"sarif"* ]]; }; then
             echo "Using pre-installed laine: ${existing}"
             echo "binary-path=${existing}" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
           if ! command -v cargo >/dev/null 2>&1; then
-            echo "::error::No compatible laine binary or cargo was found on PATH. Install Rust or specify a release that supports --no-snippets."
+            echo "::error::No compatible Laine binary or Cargo was found on PATH. Install Rust or specify a release that supports the requested format and --no-snippets."
             exit 1
           fi
 
@@ -110,7 +112,7 @@ runs:
         ARCHIVE_PATH="${DOWNLOAD_DIR}/${ASSET}"
         CHECKSUM_PATH="${ARCHIVE_PATH}.sha256"
 
-        # Descarga el archivo de suma exacto de esta versión y comprueba su formato.
+        # Download the checksum for this release asset and validate its format.
         if ! curl -fsSL --retry 3 "${BASE_URL}/${ASSET}.sha256" -o "${CHECKSUM_PATH}"; then
           echo "::error::Unable to download the SHA-256 checksum for ${ASSET}."
           exit 1
@@ -131,7 +133,7 @@ runs:
         echo "Downloading ${BASE_URL}/${ASSET}..."
         curl -fsSL --retry 3 "${BASE_URL}/${ASSET}" -o "${ARCHIVE_PATH}"
 
-        # Verifica los bytes del archivo antes de instalar cualquier contenido.
+        # Verify the archive bytes before extracting the binary.
         if command -v sha256sum >/dev/null 2>&1; then
           actual_hash="$(sha256sum -b < "${ARCHIVE_PATH}")"
         elif command -v shasum >/dev/null 2>&1; then
@@ -170,13 +172,20 @@ runs:
       run: |
         set -uo pipefail
 
-        # Verifica que el binario pueda ocultar descripciones antes de publicar el reporte.
+        # Check that the binary can suppress evidence snippets before publishing.
         if ! help_output="$("${LAINE_BIN}" analyze --help 2>/dev/null)" || [[ "${help_output}" != *"--no-snippets"* ]]; then
           echo "::error::This Action requires a Laine binary that supports --no-snippets. Use a compatible release or build it from source."
           exit 1
         fi
 
         REPORT_PATH="${RUNNER_TEMP}/laine-report.md"
+        if [[ "${LAINE_FORMAT}" == "sarif" ]]; then
+          if [[ "${help_output}" != *"sarif"* ]]; then
+            echo "::error::This Laine binary does not support SARIF. Use v0.2.0 or later, or build from source."
+            exit 1
+          fi
+          REPORT_PATH="${RUNNER_TEMP}/laine-report.sarif"
+        fi
         set +e
         "${LAINE_BIN}" analyze \
           --config "${LAINE_CONFIG}" \
@@ -188,7 +197,9 @@ runs:
         EXIT_CODE=$?
         set -e
 
-        cat "${REPORT_PATH}"
+        if [[ "${LAINE_FORMAT}" != "sarif" ]]; then
+          cat "${REPORT_PATH}"
+        fi
         echo "exit-code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
         echo "report-path=${REPORT_PATH}" >> "${GITHUB_OUTPUT}"
 
@@ -210,7 +221,11 @@ runs:
 
           let raw = "";
           if (reportPath && fs.existsSync(reportPath)) {
-            raw = fs.readFileSync(reportPath, "utf8").trim();
+            if (format === "sarif" && fs.statSync(reportPath).size > 0) {
+              raw = `### Laine Cross-Repo Impact Analysis\n\nLaine generated a SARIF report for code scanning (exit code \`${exitCode}\`).`;
+            } else {
+              raw = fs.readFileSync(reportPath, "utf8").trim();
+            }
           }
 
           if (!raw) {
@@ -240,7 +255,7 @@ runs:
               per_page: 100,
             });
 
-            // Actualiza únicamente el comentario del bot cuya primera línea es el marcador exacto.
+            // Update only the bot comment whose first line matches the marker exactly.
             const existing = comments.find(
               (comment) =>
                 comment.user?.login === "github-actions[bot]" &&

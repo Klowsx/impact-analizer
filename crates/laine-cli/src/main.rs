@@ -17,7 +17,7 @@ use laine_cli::mcp::{ServerDefaults, serve};
 use laine_cli::report::{
     classify_laine_error, cli_error_report, omit_consumers_snippets, omit_snippets,
     render_consumers_json, render_consumers_markdown, render_consumers_terminal, render_json,
-    render_markdown, render_terminal, render_workspace_validation_json,
+    render_markdown, render_sarif, render_terminal, render_workspace_validation_json,
     render_workspace_validation_text, workspace_validation_report,
 };
 use laine_core::config::{
@@ -114,8 +114,8 @@ enum Commands {
         #[arg(long)]
         staged: bool,
         /// Output format
-        #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
-        format: OutputFormat,
+        #[arg(long, value_enum, default_value_t = AnalysisFormat::Terminal)]
+        format: AnalysisFormat,
         /// Bypass the SQLite incremental extraction cache
         #[arg(long)]
         no_cache: bool,
@@ -163,8 +163,8 @@ enum Commands {
         #[arg(long, default_value = "WORKTREE")]
         head: String,
         /// Output format
-        #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
-        format: OutputFormat,
+        #[arg(long, value_enum, default_value_t = AnalysisFormat::Terminal)]
+        format: AnalysisFormat,
         /// Bypass the SQLite incremental extraction cache
         #[arg(long)]
         no_cache: bool,
@@ -358,11 +358,19 @@ enum OutputFormat {
     Markdown,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AnalysisFormat {
+    Terminal,
+    Json,
+    Markdown,
+    Sarif,
+}
+
 #[derive(Debug, Clone, Copy, Args)]
 struct AnalysisOutput {
     /// Output format
-    #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
-    format: OutputFormat,
+    #[arg(long, value_enum, default_value_t = AnalysisFormat::Terminal)]
+    format: AnalysisFormat,
     /// Bypass the SQLite incremental extraction cache
     #[arg(long)]
     no_cache: bool,
@@ -491,7 +499,12 @@ fn main() -> ExitCode {
             ) {
                 Ok(ctx) => ctx,
                 Err(err) => {
-                    print_analysis_error("Check", &err, output);
+                    print_report_error(
+                        "Check",
+                        &err,
+                        matches!(output.format, AnalysisFormat::Json),
+                        output.no_snippets,
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -585,17 +598,26 @@ fn parse_cli() -> Result<Cli, ExitCode> {
                 return Err(ExitCode::from(error.exit_code() as u8));
             }
 
+            // Keep stdout empty on malformed SARIF requests, even with duplicate format flags.
             let mut args = args
                 .iter()
                 .skip(if validation { 3 } else { 2 })
-                .take_while(|arg| *arg != "--");
+                .take_while(|arg| *arg != "--")
+                .peekable();
             let mut json = false;
             while let Some(arg) = args.next() {
-                if arg == "--format=json"
-                    || (arg == "--format" && args.next().is_some_and(|value| value == "json"))
-                {
-                    json = true;
-                    break;
+                let format = match arg.to_str() {
+                    Some("--format") => args.peek().and_then(|value| value.to_str()),
+                    Some(flag) => flag.strip_prefix("--format="),
+                    None => None,
+                };
+                match format {
+                    Some("sarif") => {
+                        json = false;
+                        break;
+                    }
+                    Some("json") => json = true,
+                    _ => {}
                 }
             }
             if json {
@@ -1432,7 +1454,7 @@ fn execute_analysis(req: AnalyzeRequest, output: AnalysisOutput) -> ExitCode {
     let result = run_analysis_with_consumer_revision(
         &req,
         output.no_cache,
-        output.include_repo_roots && matches!(output.format, OutputFormat::Json),
+        output.include_repo_roots && matches!(output.format, AnalysisFormat::Json),
         output.consumer_revision,
     );
     print_impact_result("Analysis", result, output, started)
@@ -1444,7 +1466,7 @@ fn execute_simulate(args: SimulateArgs) -> ExitCode {
     let change = match args.change.validate(&args.path) {
         Ok(change) => change,
         Err(message) => {
-            if matches!(output.format, OutputFormat::Json) {
+            if matches!(output.format, AnalysisFormat::Json) {
                 print_json_error(
                     USAGE_EXIT_CODE,
                     "invalid_arguments",
@@ -1469,7 +1491,7 @@ fn execute_simulate(args: SimulateArgs) -> ExitCode {
             producer_revision: args.producer_revision,
         },
         output.no_cache,
-        output.include_repo_roots && matches!(output.format, OutputFormat::Json),
+        output.include_repo_roots && matches!(output.format, AnalysisFormat::Json),
         output.consumer_revision,
     );
     print_impact_result("Simulate", result, output, started)
@@ -1491,10 +1513,10 @@ fn print_impact_result(
             let exit_code = report.exit_code.unwrap_or(1);
 
             match output.format {
-                OutputFormat::Terminal => {
+                AnalysisFormat::Terminal => {
                     print!("{}", render_terminal(&report, elapsed_ms));
                 }
-                OutputFormat::Json => match render_json(&report) {
+                AnalysisFormat::Json => match render_json(&report) {
                     Ok(json) => println!("{json}"),
                     Err(_) => {
                         print_json_error(
@@ -1506,15 +1528,27 @@ fn print_impact_result(
                         return ExitCode::FAILURE;
                     }
                 },
-                OutputFormat::Markdown => {
+                AnalysisFormat::Markdown => {
                     print!("{}", render_markdown(&report));
                 }
+                AnalysisFormat::Sarif => match render_sarif(&report) {
+                    Ok(sarif) => println!("{sarif}"),
+                    Err(_) => {
+                        eprintln!("{command} succeeded but SARIF could not be generated.");
+                        return ExitCode::FAILURE;
+                    }
+                },
             }
 
             ExitCode::from(exit_code)
         }
         Err(err) => {
-            print_analysis_error(command, &err, output);
+            print_report_error(
+                command,
+                &err,
+                matches!(output.format, AnalysisFormat::Json),
+                output.no_snippets,
+            );
             ExitCode::FAILURE
         }
     }
@@ -1522,13 +1556,7 @@ fn print_impact_result(
 
 // Resolve the service, run the endpoint lookup, and print the requested report format.
 fn execute_consumers(args: ConsumersArgs) -> ExitCode {
-    let output = AnalysisOutput {
-        format: args.format,
-        no_cache: args.no_cache,
-        no_snippets: args.no_snippets,
-        include_repo_roots: args.include_repo_roots,
-        consumer_revision: args.consumer_revision,
-    };
+    let json = matches!(args.format, OutputFormat::Json);
     let result = resolve_command_context(
         args.config.as_deref(),
         args.workspace.as_deref(),
@@ -1544,22 +1572,22 @@ fn execute_consumers(args: ConsumersArgs) -> ExitCode {
                 field: args.field,
                 producer_rev: args.producer_revision,
             },
-            output.no_cache,
-            output.include_repo_roots && matches!(output.format, OutputFormat::Json),
-            output.consumer_revision,
+            args.no_cache,
+            args.include_repo_roots && json,
+            args.consumer_revision,
         )
     });
     let mut report = match result {
         Ok(report) => report,
         Err(error) => {
-            print_analysis_error("Consumers", &error, output);
+            print_report_error("Consumers", &error, json, args.no_snippets);
             return ExitCode::FAILURE;
         }
     };
-    if output.no_snippets {
+    if args.no_snippets {
         omit_consumers_snippets(&mut report);
     }
-    match output.format {
+    match args.format {
         OutputFormat::Terminal => print!("{}", render_consumers_terminal(&report)),
         OutputFormat::Markdown => print!("{}", render_consumers_markdown(&report)),
         OutputFormat::Json => match render_consumers_json(&report) {
@@ -1579,11 +1607,11 @@ fn execute_consumers(args: ConsumersArgs) -> ExitCode {
 }
 
 // Translate report failures to stable error codes without including raw input in JSON.
-fn print_analysis_error(command: &str, error: &LaineError, output: AnalysisOutput) {
-    if matches!(output.format, OutputFormat::Json) {
+fn print_report_error(command: &str, error: &LaineError, json: bool, no_snippets: bool) {
+    if json {
         let (code, remediation, message) = classify_laine_error(command, error);
         print_json_error(1, code, remediation, message);
-    } else if output.no_snippets {
+    } else if no_snippets {
         eprintln!("{command} failed. Run locally without --no-snippets for details.");
     } else {
         eprintln!("{command} error: {error}");

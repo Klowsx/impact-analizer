@@ -15,6 +15,8 @@ fn consumers_resolve_urls_and_report_ambiguity_identically() {
         ("alpha", "https://example.test/v2"),
     ]
     .map(|(name, base)| ServiceConfig {
+        subdir: None,
+        include: Vec::new(),
         name: name.into(),
         path: name.into(),
         openapi: None,

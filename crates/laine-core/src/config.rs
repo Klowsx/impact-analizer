@@ -195,12 +195,185 @@ impl RouteSourceConfig {
 pub struct ServiceConfig {
     pub name: String,
     pub path: PathBuf,
+    /// Service directory relative to the checkout root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<PathBuf>,
+    /// Git-relative globs that replace the default directory filter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
     #[serde(default)]
     pub openapi: Option<PathBuf>,
     #[serde(default)]
     pub routes: Option<RouteSourceConfig>,
     #[serde(default)]
     pub base_urls: Vec<String>,
+}
+
+impl ServiceConfig {
+    /// Return the service directory as a Git-relative POSIX path.
+    pub fn normalized_subdir(&self) -> Option<String> {
+        let path = normalize_service_path(&self.subdir.as_ref()?.to_string_lossy());
+        (!path.is_empty()).then_some(path)
+    }
+
+    /// Convert a service-relative path to a Git-relative snapshot path.
+    pub fn scope_path(&self, rel: &str) -> String {
+        let rel = normalize_service_path(rel);
+        match self.normalized_subdir() {
+            Some(dir) if rel.is_empty() => dir,
+            Some(dir) => format!("{dir}/{rel}"),
+            None => rel,
+        }
+    }
+
+    /// Check a Git-relative file against explicit globs or the service directory.
+    pub fn matches_snapshot_file(&self, git_rel_path: &str) -> bool {
+        self.snapshot_scope().matches(git_rel_path)
+    }
+
+    /// Compile the inclusion rules once when scanning many files.
+    pub fn snapshot_scope(&self) -> SnapshotScope {
+        SnapshotScope {
+            subdir: self.normalized_subdir(),
+            include: self
+                .include
+                .iter()
+                .map(|pattern| compile_glob(pattern))
+                .collect(),
+        }
+    }
+
+    // Check for a shared path even when neither glob is a literal.
+    pub(crate) fn includes_overlap(&self, other: &Self) -> bool {
+        self.include.is_empty()
+            || other.include.is_empty()
+            || self.include.iter().any(|left| {
+                let left = compile_glob(left);
+                other
+                    .include
+                    .iter()
+                    .any(|right| globs_overlap(&left, &compile_glob(right)))
+            })
+    }
+}
+
+/// Compiled Git-relative file selection for a configured service.
+pub struct SnapshotScope {
+    subdir: Option<String>,
+    include: Vec<Vec<GlobToken>>,
+}
+
+impl SnapshotScope {
+    /// Check whether the file is selected, including paths outside the service directory.
+    pub fn matches(&self, path: &str) -> bool {
+        if self.include.is_empty() {
+            return self.subdir.as_deref().is_none_or(|dir| {
+                path == dir
+                    || path
+                        .strip_prefix(dir)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            });
+        }
+        self.include.iter().any(|glob| matches_glob(glob, path))
+    }
+}
+
+// Remove redundant separators and current-directory components.
+fn normalize_service_path(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    Literal(char),
+    One,
+    Star,
+    Globstar,
+    DirectoryStart,
+    DirectoryBody,
+}
+
+// Compile globstars followed by a slash so they can also match zero directories.
+fn compile_glob(pattern: &str) -> Vec<GlobToken> {
+    use GlobToken::*;
+    let pattern = normalize_service_path(pattern);
+    let mut chars = pattern.chars().peekable();
+    let mut tokens = Vec::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                if chars.next_if_eq(&'/').is_some() {
+                    tokens.extend([DirectoryStart, DirectoryBody]);
+                } else {
+                    tokens.push(Globstar);
+                }
+            }
+            '*' => tokens.push(Star),
+            '?' => tokens.push(One),
+            ch => tokens.push(Literal(ch)),
+        }
+    }
+    tokens
+}
+
+// Return the state reachable without consuming a character and the character transitions.
+fn glob_transitions(
+    glob: &[GlobToken],
+    state: usize,
+) -> (Option<usize>, [Option<(GlobToken, usize)>; 2]) {
+    use GlobToken::*;
+    match glob.get(state) {
+        Some(Literal(ch)) => (None, [Some((Literal(*ch), state + 1)), None]),
+        Some(One) => (None, [Some((One, state + 1)), None]),
+        Some(Star) => (Some(state + 1), [Some((One, state)), None]),
+        Some(Globstar) => (Some(state + 1), [Some((Globstar, state)), None]),
+        Some(DirectoryStart) => (Some(state + 2), [Some((One, state + 1)), None]),
+        Some(DirectoryBody) => (None, [Some((One, state)), Some((Literal('/'), state - 1))]),
+        None => (None, [None; 2]),
+    }
+}
+
+// Check whether two transitions can consume a common character.
+fn compatible_glob_chars(left: GlobToken, right: GlobToken) -> bool {
+    use GlobToken::*;
+    match (left, right) {
+        (Literal(a), Literal(b)) => a == b,
+        (Literal('/'), One) | (One, Literal('/')) => false,
+        _ => true,
+    }
+}
+
+// Walk the pattern against the literal snapshot path.
+fn matches_glob(glob: &[GlobToken], path: &str) -> bool {
+    let literal: Vec<_> = path.chars().map(GlobToken::Literal).collect();
+    globs_overlap(glob, &literal)
+}
+
+// Traverse reachable pairs of states to decide whether the two patterns can match a common path.
+fn globs_overlap(left: &[GlobToken], right: &[GlobToken]) -> bool {
+    let mut pending = vec![(0, 0)];
+    let mut visited = BTreeSet::new();
+    while let Some((a, b)) = pending.pop() {
+        if (a, b) == (left.len(), right.len()) {
+            return true;
+        }
+        if !visited.insert((a, b)) {
+            continue;
+        }
+        let (skip_a, consume_a) = glob_transitions(left, a);
+        let (skip_b, consume_b) = glob_transitions(right, b);
+        pending.extend(skip_a.map(|next| (next, b)));
+        pending.extend(skip_b.map(|next| (a, next)));
+        for (ch_a, next_a) in consume_a.into_iter().flatten() {
+            pending.extend(consume_b.iter().flatten().filter_map(|&(ch_b, next_b)| {
+                compatible_glob_chars(ch_a, ch_b).then_some((next_a, next_b))
+            }));
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -297,6 +470,78 @@ impl WorkspaceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Build a service with optional monorepo selection rules.
+    fn scoped_service(subdir: Option<&str>, include: &[&str]) -> ServiceConfig {
+        ServiceConfig {
+            name: "api".into(),
+            path: ".".into(),
+            subdir: subdir.map(PathBuf::from),
+            include: include.iter().map(|pattern| (*pattern).into()).collect(),
+            openapi: None,
+            routes: None,
+            base_urls: Vec::new(),
+        }
+    }
+
+    // Normalize both separator styles and treat an empty scope as the checkout root.
+    #[test]
+    fn normalizes_subdir_and_scopes_service_paths() {
+        let scoped = scoped_service(Some(r"/./apps\api//"), &[]);
+        assert_eq!(scoped.normalized_subdir().as_deref(), Some("apps/api"));
+        assert_eq!(
+            scoped.scope_path(r"./src\routes.ts"),
+            "apps/api/src/routes.ts"
+        );
+        assert_eq!(scoped.scope_path("."), "apps/api");
+        for subdir in [None, Some(""), Some(".")] {
+            let unscoped = scoped_service(subdir, &[]);
+            assert_eq!(unscoped.normalized_subdir(), None);
+            assert_eq!(unscoped.scope_path("./src/routes.ts"), "src/routes.ts");
+        }
+    }
+
+    // Match directory boundaries and use explicit globs for shared packages.
+    #[test]
+    fn matches_snapshot_files_with_posix_globs() {
+        let scoped = scoped_service(Some("apps/api"), &[]);
+        assert!(scoped.matches_snapshot_file("apps/api"));
+        assert!(scoped.matches_snapshot_file("apps/api/src/v1/routes.ts"));
+        assert!(!scoped.matches_snapshot_file("apps/api2/routes.ts"));
+        assert!(scoped_service(None, &[]).matches_snapshot_file("apps/admin/main.ts"));
+
+        let included = scoped_service(
+            Some("apps/api"),
+            &["apps/web/**/*.ts", "packages/sdk/*/file?.ts", "shared/**"],
+        );
+        for file in [
+            "apps/web/index.ts",
+            "apps/web/src/features/index.ts",
+            "packages/sdk/src/file1.ts",
+            "shared/a/b/c.ts",
+        ] {
+            assert!(included.matches_snapshot_file(file), "{file}");
+        }
+        for file in [
+            "apps/web2/index.ts",
+            "apps/web/src/index.js",
+            "apps/api/index.ts",
+            "packages/sdk/src/v1/file1.ts",
+            "packages/sdk/src/file12.ts",
+        ] {
+            assert!(!included.matches_snapshot_file(file), "{file}");
+        }
+    }
+
+    // Compare the languages of two include patterns without depending on the current file list.
+    #[test]
+    fn recognizes_overlapping_and_disjoint_include_patterns() {
+        let web = scoped_service(None, &["apps/web/**/file?.ts"]);
+        assert!(web.includes_overlap(&scoped_service(None, &["apps/*/file1.ts"])));
+        assert!(web.includes_overlap(&scoped_service(None, &["**/*.ts"])));
+        assert!(!web.includes_overlap(&scoped_service(None, &["apps/web2/**"])));
+        assert!(!web.includes_overlap(&scoped_service(None, &["apps/web/**/file12.ts"])));
+    }
 
     #[test]
     fn parses_valid_workspace_config() {

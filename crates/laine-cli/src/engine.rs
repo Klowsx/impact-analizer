@@ -29,7 +29,7 @@ use laine_core::request::HttpRequestEvidence;
 use laine_core::routes::{
     ExtractedRoute, detect_openapi_discrepancies, diff_routes, normalize_route_path,
 };
-use laine_core::workspace::{WorkspaceRegistry, normalize_absolute_path};
+use laine_core::workspace::{WorkspaceRegistry, normalize_absolute_path, workspace_service_path};
 use laine_py::routes::flask_unresolved_mounts;
 use laine_py::{
     PyExtractContext, PyFileExtraction, extract_fastapi_snapshot, extract_flask_routes,
@@ -189,7 +189,7 @@ struct TsBlobFacts {
 }
 
 impl ConsumerInputs {
-    // Identifies mutable snapshots by all paths and the relevant content identities.
+    // Identify mutable snapshots using scoped paths and relevant config identities.
     fn cache_key(&self, revision: &str) -> Result<String> {
         Ok(format!("{revision}:{}", fingerprint_json(&self.blobs)?))
     }
@@ -433,8 +433,7 @@ pub fn run_analysis_with_consumer_revision(
         return Err(LaineError::ConfigInvalid(message));
     }
 
-    let producer_path = resolve_repo_path(config_dir, &target_service.path);
-    let producer_git = GitRepo::new(&producer_path);
+    let producer_git = service_checkout(config_dir, target_service);
     let base_sha = producer_git.resolve_revision(&req.base_rev)?;
     let head_sha = producer_git.resolve_revision(&req.head_rev)?;
 
@@ -457,8 +456,13 @@ pub fn run_analysis_with_consumer_revision(
     let mut base_openapi_contract = None;
     let mut head_openapi_complete = true;
     if let Some(openapi_rel) = target_service.openapi.as_deref() {
-        let (base_document, head_document) =
-            read_openapi_snapshots(&producer_git, &base_sha, &head_sha, openapi_rel)?;
+        let (base_document, head_document) = read_openapi_snapshots(
+            &producer_git,
+            &base_sha,
+            &head_sha,
+            target_service,
+            openapi_rel,
+        )?;
         let before = base_document.extract(&producer_git, &base_sha, &target_service.name)?;
         let after = head_document.extract(&producer_git, &head_sha, &target_service.name)?;
         producer_base = record_openapi_coverage(
@@ -508,9 +512,9 @@ pub fn run_analysis_with_consumer_revision(
     // 2. Optional code-based producer route extraction (Express / Laravel / FastAPI / Flask)
     if let Some(route_cfg) = target_service.routes.as_ref() {
         let (base_routes, base_extraction) =
-            extract_producer_routes(&producer_git, &target_service.name, &base_sha, route_cfg)?;
+            extract_producer_routes(&producer_git, target_service, &base_sha, route_cfg)?;
         let (head_routes, head_extraction) =
-            extract_producer_routes(&producer_git, &target_service.name, &head_sha, route_cfg)?;
+            extract_producer_routes(&producer_git, target_service, &head_sha, route_cfg)?;
         files_analyzed += base_extraction.coverage.analyzed;
         producer_base.accumulate(base_extraction.coverage);
         producer_head.accumulate(head_extraction.coverage);
@@ -659,7 +663,8 @@ fn load_producer_catalog(
 ) -> Result<ProducerCatalog> {
     let mut catalog = ProducerCatalog::default();
     if let Some(openapi) = &service.openapi {
-        let snapshot = OpenApiSnapshot::read(git, revision, &to_git_posix_path(openapi))?;
+        let path = service.scope_path(&to_git_posix_path(openapi));
+        let snapshot = OpenApiSnapshot::read(git, revision, &path)?;
         let extraction = snapshot.extract(git, revision, &service.name)?;
         catalog.coverage = record_openapi_coverage(
             &extraction,
@@ -684,7 +689,7 @@ fn load_producer_catalog(
     }
 
     if let Some(routes) = &service.routes {
-        let (routes, extraction) = extract_producer_routes(git, &service.name, revision, routes)?;
+        let (routes, extraction) = extract_producer_routes(git, service, revision, routes)?;
         catalog.coverage.accumulate(extraction.coverage);
         extraction.append_diagnostics(
             &mut catalog.diagnostics,
@@ -733,7 +738,7 @@ pub fn query_endpoint_consumers(
         ))
     })?;
     let config_dir = config_directory(&req.config_path);
-    let git = GitRepo::new(resolve_repo_path(config_dir, &service.path));
+    let git = service_checkout(config_dir, service);
     let producer_revision = git.resolve_revision(&req.producer_rev)?;
     let ProducerCatalog {
         endpoints,
@@ -914,11 +919,11 @@ fn populate_consumers_into_graph(
         let jobs: Vec<_> = services
             .iter()
             .map(|service| {
-                let git = GitRepo::new(resolve_repo_path(config_dir, &service.path));
+                let git = service_checkout(config_dir, service);
                 let revision = git.resolve_revision(consumer_revision.git_revision())?;
                 let inputs =
                     if cache.is_some() && !matches!(consumer_revision, ConsumerRevision::Head) {
-                        Some(load_consumer_inputs(&git, &revision)?)
+                        Some(load_consumer_inputs(&git, &revision, service)?)
                     } else {
                         None
                     };
@@ -960,7 +965,7 @@ fn populate_consumers_into_graph(
                 ConsumerRepoWork::Extract { git, inputs } => {
                     let inputs = match inputs {
                         Some(inputs) => inputs,
-                        None => load_consumer_inputs(&git, &revision)?,
+                        None => load_consumer_inputs(&git, &revision, service)?,
                     };
                     let context = ConsumerExtraction {
                         git: &git,
@@ -969,7 +974,10 @@ fn populate_consumers_into_graph(
                         config_hash: &config_hash,
                         cache: cache.as_ref(),
                     };
-                    (extract_consumer_repo(inputs, config, &context)?, true)
+                    (
+                        extract_consumer_repo(inputs, config, service, &context)?,
+                        true,
+                    )
                 }
             };
             Ok((revision, cache_key, snapshot, cache_miss))
@@ -1023,6 +1031,7 @@ fn populate_consumers_into_graph(
 }
 
 // Describe the workspace and optionally expose the absolute repository roots.
+// Keep evidence paths relative to the Git checkout when local roots are requested.
 fn workspace_identity(
     config: &WorkspaceConfig,
     config_path: &Path,
@@ -1035,7 +1044,8 @@ fn workspace_identity(
             .services
             .iter()
             .map(|service| {
-                let path = normalize_absolute_path(&resolve_repo_path(config_dir, &service.path));
+                let git = service_checkout(config_dir, service);
+                let path = normalize_absolute_path(git.root());
                 (service.name.clone(), path.to_string_lossy().into_owned())
             })
             .collect()
@@ -1047,7 +1057,7 @@ fn workspace_identity(
 
 /// Pre-computes and persists consumer AST extraction snapshots for every repository declared
 /// in `config_path`, populating the SQLite incremental cache for subsequent `laine analyze` runs.
-// Exige acceso al caché cuando se solicita explícitamente precalcularlo.
+/// Requires a writable cache when indexing is requested explicitly.
 pub fn index_workspace(config_path: &Path) -> Result<IndexSummary> {
     let config = WorkspaceConfig::load_from_path(config_path)?;
     let config_dir = config_directory(config_path);
@@ -1060,8 +1070,7 @@ pub fn index_workspace(config_path: &Path) -> Result<IndexSummary> {
     let mut cache_misses = 0usize;
 
     for service in &config.services {
-        let repo_path = resolve_repo_path(config_dir, &service.path);
-        let git = GitRepo::new(&repo_path);
+        let git = service_checkout(config_dir, service);
         let head_sha = git.resolve_revision("HEAD")?;
 
         let is_valid_hit = cache
@@ -1081,8 +1090,8 @@ pub fn index_workspace(config_path: &Path) -> Result<IndexSummary> {
                 config_hash: &config_hash,
                 cache: Some(&cache),
             };
-            let snapshot =
-                extract_consumer_repo(load_consumer_inputs(&git, &head_sha)?, &config, &context)?;
+            let inputs = load_consumer_inputs(&git, &head_sha, service)?;
+            let snapshot = extract_consumer_repo(inputs, &config, service, &context)?;
             let payload = serde_json::to_string(&snapshot)
                 .map_err(|err| LaineError::Cache(err.to_string()))?;
             cache
@@ -1103,8 +1112,12 @@ pub fn index_workspace(config_path: &Path) -> Result<IndexSummary> {
     })
 }
 
-// Lists snapshot identities and reads mutable worktree sources once for fingerprinting.
-fn load_consumer_inputs(git: &GitRepo, rev: &str) -> Result<ConsumerInputs> {
+// Retain scoped snapshot identities and configs needed for alias resolution.
+fn load_consumer_inputs(
+    git: &GitRepo,
+    rev: &str,
+    service: &ServiceConfig,
+) -> Result<ConsumerInputs> {
     let worktree = rev == WORKTREE_REV;
     let mut blobs = if worktree {
         git.list_files(rev)?
@@ -1114,14 +1127,20 @@ fn load_consumer_inputs(git: &GitRepo, rev: &str) -> Result<ConsumerInputs> {
     } else {
         git.list_file_blobs(rev)?
     };
+    let scope = service.snapshot_scope();
+    let subdir = service.normalized_subdir();
+    let config_paths: Vec<_> = blobs
+        .keys()
+        .filter(|file| {
+            is_tsconfig_file(file)
+                && (scope.matches(file) || is_ancestor_config(file, subdir.as_deref()))
+        })
+        .cloned()
+        .collect();
+    blobs.retain(|file, _| scope.matches(file) || config_paths.binary_search(file).is_ok());
     let candidates: Vec<_> = blobs
         .keys()
         .filter(|file| is_analyzable_ts_or_js(file) || is_analyzable_python(file))
-        .cloned()
-        .collect();
-    let config_paths: Vec<_> = blobs
-        .keys()
-        .filter(|file| is_tsconfig_file(file))
         .cloned()
         .collect();
     let mut source_pool = SourcePool::default();
@@ -1152,6 +1171,7 @@ fn load_consumer_inputs(git: &GitRepo, rev: &str) -> Result<ConsumerInputs> {
 fn extract_consumer_repo(
     inputs: ConsumerInputs,
     config: &WorkspaceConfig,
+    service: &ServiceConfig,
     context: &ConsumerExtraction<'_>,
 ) -> Result<CachedConsumerRepo> {
     let ConsumerInputs {
@@ -1228,8 +1248,11 @@ fn extract_consumer_repo(
             }
         }
     }
-    let resolver =
-        ModuleResolver::from_configs(&blobs.keys().cloned().collect::<Vec<_>>(), &configs);
+    let resolver = ModuleResolver::from_configs_in_dir(
+        &blobs.keys().cloned().collect::<Vec<_>>(),
+        &configs,
+        service.normalized_subdir().as_deref(),
+    );
     let resolve_import =
         |importer: &str, specifier: &str| resolver.resolve_import(importer, specifier);
     let axios_imports = resolve_axios_imports(&axios_modules, &resolve_import);
@@ -1577,11 +1600,11 @@ fn apply_cached_consumer_repo(
 /// Supply discovery with the framework paths from the analysis engine's snapshot extractor.
 pub fn catalog_workspace_routes(
     git: &GitRepo,
-    service_name: &str,
+    service: &ServiceConfig,
     revision: &str,
     route_cfg: &RouteSourceConfig,
 ) -> Vec<String> {
-    extract_producer_routes(git, service_name, revision, route_cfg)
+    extract_producer_routes(git, service, revision, route_cfg)
         .map(|(routes, _)| {
             routes
                 .into_iter()
@@ -1594,40 +1617,49 @@ pub fn catalog_workspace_routes(
 /// Collect route snapshot failures, including Flask mounts, for workspace validation.
 pub fn check_workspace_routes(
     git: &GitRepo,
-    service_name: &str,
+    service: &ServiceConfig,
     revision: &str,
     route_cfg: &RouteSourceConfig,
 ) -> Result<Vec<(String, ExtractionFailure)>> {
-    extract_route_snapshot(git, service_name, revision, route_cfg, true)
+    extract_route_snapshot(git, service, revision, route_cfg, true)
         .map(|(_, extraction)| extraction.failures.into_iter().collect())
 }
 
 // Extract routes while preserving the analysis report's established coverage.
 fn extract_producer_routes(
     git: &GitRepo,
-    service_name: &str,
+    service: &ServiceConfig,
     rev: &str,
     route_cfg: &RouteSourceConfig,
 ) -> Result<(Vec<ExtractedRoute>, FileExtraction)> {
-    extract_route_snapshot(git, service_name, rev, route_cfg, false)
+    extract_route_snapshot(git, service, rev, route_cfg, false)
 }
 
 // Load one snapshot for the framework and keep failures associated with their source files.
 fn extract_route_snapshot(
     git: &GitRepo,
-    service_name: &str,
+    service: &ServiceConfig,
     rev: &str,
     route_cfg: &RouteSourceConfig,
     check_flask_mounts: bool,
 ) -> Result<(Vec<ExtractedRoute>, FileExtraction)> {
     let all_files = git.list_files(rev)?;
-    let selected = route_cfg.snapshot_files();
-    // Look for mounts and imports outside the configured files in the same revision.
+    let service_name = &service.name;
+    let selected: BTreeSet<_> = route_cfg
+        .snapshot_files()
+        .into_iter()
+        .map(|file| service.scope_path(&file))
+        .collect();
+    let scope = service.snapshot_scope();
+    // Look for mounts and imports within the service scope in the same revision.
     let candidate_files: Vec<_> = all_files
         .iter()
         .filter(|file| {
             if selected.contains(file.as_str()) {
                 return true;
+            }
+            if !scope.matches(file) {
+                return false;
             }
             match route_cfg.framework {
                 RouteFramework::Laravel => false,
@@ -1647,13 +1679,25 @@ fn extract_route_snapshot(
     let prefix = route_cfg.prefix.as_deref();
     let snapshot = match route_cfg.framework {
         RouteFramework::Express => {
+            let subdir = service.normalized_subdir();
             let config_files = all_files
                 .iter()
-                .filter(|file| is_tsconfig_file(file))
+                .filter(|file| {
+                    is_tsconfig_file(file)
+                        && (scope.matches(file) || is_ancestor_config(file, subdir.as_deref()))
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             let configs = git.read_files_batch(rev, &config_files)?;
-            let resolver = ModuleResolver::from_git_snapshot(&all_files, &configs);
+            let tracked_files = all_files
+                .into_iter()
+                .filter(|file| selected.contains(file) || scope.matches(file))
+                .collect::<Vec<_>>();
+            let resolver = ModuleResolver::from_git_snapshot_in_dir(
+                &tracked_files,
+                &configs,
+                subdir.as_deref(),
+            );
             let (snapshot, errors) = extract_express_snapshot(
                 service_name,
                 &batch_contents,
@@ -1714,9 +1758,10 @@ fn read_openapi_snapshots(
     git: &GitRepo,
     base: &str,
     head: &str,
+    service: &ServiceConfig,
     configured: &Path,
 ) -> Result<(OpenApiSnapshot, OpenApiSnapshot)> {
-    let path = to_git_posix_path(configured);
+    let path = service.scope_path(&to_git_posix_path(configured));
     let path = path.as_str();
     let read = |revision| match OpenApiSnapshot::read(git, revision, path) {
         Ok(snapshot) => Ok(Some(snapshot)),
@@ -1822,12 +1867,10 @@ fn workspace_identifier(config_path: &Path) -> String {
     )
 }
 
-fn resolve_repo_path(config_dir: &Path, service_path: &Path) -> PathBuf {
-    if service_path.is_absolute() {
-        service_path.to_path_buf()
-    } else {
-        config_dir.join(service_path)
-    }
+// Run Git at the checkout root so snapshot paths use a consistent base.
+fn service_checkout(config_dir: &Path, service: &ServiceConfig) -> GitRepo {
+    let path = workspace_service_path(config_dir, service);
+    GitRepo::discover(&path).unwrap_or_else(|_| GitRepo::new(path))
 }
 
 fn is_analyzable_ts_or_js(path: &str) -> bool {
@@ -1892,4 +1935,17 @@ fn is_tsconfig_file(path: &str) -> bool {
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     (file_name.starts_with("tsconfig") || file_name.starts_with("jsconfig"))
         && file_name.ends_with(".json")
+}
+
+// Keep configs in the project directory and in each of its ancestors.
+fn is_ancestor_config(path: &str, subdir: Option<&str>) -> bool {
+    let Some((dir, _)) = path.rsplit_once('/') else {
+        return true;
+    };
+    subdir.is_some_and(|root| {
+        root == dir
+            || root
+                .strip_prefix(dir)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    })
 }

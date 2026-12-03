@@ -181,6 +181,8 @@ Route::get('/health', 'HealthController@check');
         version: 1,
         services: vec![
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "laravel-api".into(),
                 path: "./laravel-api".into(),
                 openapi: None,
@@ -192,6 +194,8 @@ Route::get('/health', 'HealthController@check');
                 base_urls: vec!["https://api.local".into()],
             },
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "web-portal".into(),
                 path: "./web-portal".into(),
                 openapi: None,

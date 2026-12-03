@@ -5921,6 +5921,8 @@ mod tests {
     #[test]
     fn reports_summaries_that_exceed_the_hop_limit() {
         let services = vec![laine_core::config::ServiceConfig {
+            subdir: None,
+            include: Vec::new(),
             name: "api".into(),
             path: "api".into(),
             openapi: None,
@@ -5967,6 +5969,8 @@ mod tests {
 
     fn user_services() -> Vec<ServiceConfig> {
         vec![ServiceConfig {
+            subdir: None,
+            include: Vec::new(),
             name: "user-service".into(),
             path: PathBuf::from("./user-service"),
             openapi: Some(PathBuf::from("openapi.yaml")),

@@ -152,6 +152,8 @@ paths:
         version: 1,
         services: vec![
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "customer-service".into(),
                 path: "./customer-service".into(),
                 openapi: Some("openapi.yaml".into()),
@@ -159,6 +161,8 @@ paths:
                 base_urls: vec!["http://customer-service".into()],
             },
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "billing-service".into(),
                 path: "./billing-service".into(),
                 openapi: None,
@@ -166,6 +170,8 @@ paths:
                 base_urls: vec!["http://billing-service".into()],
             },
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "accounting-service".into(),
                 path: "./accounting-service".into(),
                 openapi: None,
@@ -173,6 +179,8 @@ paths:
                 base_urls: vec!["http://accounting-service".into()],
             },
             ServiceConfig {
+                subdir: None,
+                include: Vec::new(),
                 name: "shipping-service".into(),
                 path: "./shipping-service".into(),
                 openapi: None,

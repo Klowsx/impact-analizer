@@ -321,6 +321,7 @@ fn config_string(value: &JsonValue) -> Option<&String> {
 pub struct ModuleResolver {
     files: HashSet<String>,
     base_url: Option<String>,
+    fallback_alias_roots: Vec<String>,
     /// (pattern, replacement targets) from `tsconfig.json` `compilerOptions.paths`,
     /// ordered deterministically by longest static prefix first.
     path_aliases: Vec<(String, Vec<String>)>,
@@ -333,17 +334,35 @@ impl ModuleResolver {
         tracked_files: &[String],
         tsconfig_sources: &BTreeMap<String, String>,
     ) -> Self {
+        Self::from_git_snapshot_in_dir(tracked_files, tsconfig_sources, None)
+    }
+
+    /// Parse raw snapshot configs and resolve aliases relative to the service directory.
+    pub fn from_git_snapshot_in_dir(
+        tracked_files: &[String],
+        tsconfig_sources: &BTreeMap<String, String>,
+        root_dir: Option<&str>,
+    ) -> Self {
         let configs = tsconfig_sources
             .iter()
             .map(|(path, source)| (path.clone(), ResolverConfig::extract(source)))
             .collect();
-        Self::from_configs(tracked_files, &configs)
+        Self::from_configs_in_dir(tracked_files, &configs, root_dir)
     }
 
     /// Builds a snapshot resolver from structured configs, including cached blob facts.
     pub fn from_configs(
         tracked_files: &[String],
         configs: &BTreeMap<String, ResolverConfig>,
+    ) -> Self {
+        Self::from_configs_in_dir(tracked_files, configs, None)
+    }
+
+    /// Find the service's project config and anchor conventional aliases to its directory.
+    pub fn from_configs_in_dir(
+        tracked_files: &[String],
+        configs: &BTreeMap<String, ResolverConfig>,
+        root_dir: Option<&str>,
     ) -> Self {
         let mut files = HashSet::with_capacity(tracked_files.len());
         for path in tracked_files {
@@ -366,15 +385,10 @@ impl ModuleResolver {
             })
             .collect();
 
-        let root_config_key = if normalized_configs.contains_key("tsconfig.json") {
-            Some("tsconfig.json")
-        } else if normalized_configs.contains_key("jsconfig.json") {
-            Some("jsconfig.json")
-        } else {
-            None
-        };
+        let root_dir = root_dir.and_then(normalize_posix_path).unwrap_or_default();
+        let root_config_key = project_config(&root_dir, &normalized_configs);
 
-        let (base_url, path_aliases) = match root_config_key {
+        let (base_url, path_aliases) = match root_config_key.as_deref() {
             Some(root_key) => build_tsconfig_rules(root_key, &normalized_configs),
             None => (None, Vec::new()),
         };
@@ -382,6 +396,10 @@ impl ModuleResolver {
         Self {
             files,
             base_url,
+            fallback_alias_roots: FALLBACK_ALIAS_ROOTS
+                .iter()
+                .filter_map(|root| join_and_normalize(&root_dir, root))
+                .collect(),
             path_aliases,
         }
     }
@@ -421,7 +439,7 @@ impl ModuleResolver {
         if !matched_tsconfig_alias
             && let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/"))
         {
-            for root in FALLBACK_ALIAS_ROOTS {
+            for root in &self.fallback_alias_roots {
                 if let Some(candidate) = join_and_normalize(root, rest)
                     && let Some(found) = self.probe_candidate(&candidate, dir_only)
                 {
@@ -509,6 +527,29 @@ impl ModuleResolver {
 
         None
     }
+}
+
+// Prefer local configs, then search ancestors for TypeScript before falling back to JavaScript.
+fn project_config(root: &str, configs: &BTreeMap<String, &ResolverConfig>) -> Option<String> {
+    let config_at =
+        |dir, filename| join_and_normalize(dir, filename).filter(|key| configs.contains_key(key));
+    if let Some(local) =
+        config_at(root, "tsconfig.json").or_else(|| config_at(root, "jsconfig.json"))
+    {
+        return Some(local);
+    }
+    let mut dir = root;
+    let mut fallback = None;
+    while !dir.is_empty() {
+        dir = parent_dir(dir);
+        if let Some(tsconfig) = config_at(dir, "tsconfig.json") {
+            return Some(tsconfig);
+        }
+        if fallback.is_none() {
+            fallback = config_at(dir, "jsconfig.json");
+        }
+    }
+    fallback
 }
 
 #[derive(Debug, Clone)]
@@ -1474,6 +1515,108 @@ mod tests {
             resolver.resolve_import("web/App.jsx", "@/api/users"),
             Some("web/api/users.js".to_string())
         );
+    }
+
+    // Prefer the app config and preserve the checkout-relative base config it extends.
+    #[test]
+    fn resolves_monorepo_config_and_its_ancestor_extends() {
+        let paths = files(&["apps/web/src/local.ts", "packages/sdk/client.ts"]);
+        let configs = [
+            (
+                "apps/web/tsconfig.json",
+                r#"{"extends":"../../tsconfig.base.json","compilerOptions":{"paths":{"@local":["src/local"]}}}"#,
+            ),
+            (
+                "tsconfig.base.json",
+                r#"{"compilerOptions":{"paths":{"@sdk/*":["packages/sdk/*"]}}}"#,
+            ),
+            ("tsconfig.json", r#"{"compilerOptions":{"paths":{"@sdk/*":["unknown/*"]}}}"#),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.into(), ResolverConfig::extract(source)))
+        .collect();
+        let resolver = ModuleResolver::from_configs_in_dir(&paths, &configs, Some("apps/web"));
+        assert_eq!(
+            resolver
+                .resolve_import("apps/web/index.ts", "@sdk/client")
+                .as_deref(),
+            Some("packages/sdk/client.ts")
+        );
+        assert_eq!(
+            resolver
+                .resolve_import("apps/web/index.ts", "@local")
+                .as_deref(),
+            Some("apps/web/src/local.ts")
+        );
+    }
+
+    // Keep conventional aliases anchored to the app even when using an ancestor config.
+    #[test]
+    fn anchors_monorepo_fallback_aliases_to_service_directory() {
+        let paths = files(&[
+            "apps/web/app/client.ts",
+            "apps/web/src/client.ts",
+            "app/other.ts",
+            "apps/shared.ts",
+        ]);
+        let configs = [(
+            "apps/jsconfig.json",
+            r#"{"compilerOptions":{"paths":{"@shared":["shared.ts"]}}}"#,
+        )]
+        .into_iter()
+        .map(|(path, source)| (path.into(), ResolverConfig::extract(source)))
+        .collect();
+        let resolver = ModuleResolver::from_configs_in_dir(&paths, &configs, Some("apps/web"));
+        for alias in ["@/client", "~/client"] {
+            assert_eq!(
+                resolver
+                    .resolve_import("apps/web/index.ts", alias)
+                    .as_deref(),
+                Some("apps/web/app/client.ts")
+            );
+        }
+        assert_eq!(
+            resolver.resolve_import("apps/web/index.ts", "@/other"),
+            None
+        );
+        assert_eq!(
+            resolver
+                .resolve_import("apps/web/index.ts", "@shared")
+                .as_deref(),
+            Some("apps/shared.ts")
+        );
+    }
+
+    // A local JavaScript config wins over ancestor configs, which otherwise prefer TypeScript.
+    #[test]
+    fn prefers_local_config_before_ancestor_typescript_and_javascript() {
+        let paths = files(&["apps/web/local.ts", "apps/shared.ts", "shared.ts"]);
+        let mut configs: BTreeMap<_, _> = [
+            (
+                "apps/web/jsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@config":["local.ts"]}}}"#,
+            ),
+            (
+                "apps/jsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@config":["shared.ts"]}}}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@config":["shared.ts"]}}}"#,
+            ),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.into(), ResolverConfig::extract(source)))
+        .collect();
+        let resolve = |configs: &BTreeMap<String, ResolverConfig>| {
+            ModuleResolver::from_configs_in_dir(&paths, configs, Some("apps/web"))
+                .resolve_import("apps/web/index.ts", "@config")
+        };
+        assert_eq!(resolve(&configs).as_deref(), Some("apps/web/local.ts"));
+        configs.remove("apps/web/jsconfig.json");
+        assert_eq!(resolve(&configs).as_deref(), Some("shared.ts"));
+        configs.remove("tsconfig.json");
+        assert_eq!(resolve(&configs).as_deref(), Some("apps/shared.ts"));
     }
 
     #[test]

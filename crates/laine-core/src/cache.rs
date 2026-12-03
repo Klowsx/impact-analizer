@@ -10,7 +10,7 @@ use crate::config::{CustomClientConfig, WorkspaceConfig};
 use crate::error::{LaineError, Result};
 
 // Version both the repository and per-blob extraction payloads.
-pub const CACHE_SCHEMA_VERSION: u32 = 17;
+pub const CACHE_SCHEMA_VERSION: u32 = 18;
 const PHYSICAL_SCHEMA_VERSION: u32 = 2;
 
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -572,7 +572,10 @@ mod tests {
             .unwrap();
         assert_eq!(metadata.len(), 5);
         assert_eq!(metadata["physical_schema_version"], "2");
-        assert_eq!(metadata["logical_schema_version"], "17");
+        assert_eq!(
+            metadata["logical_schema_version"],
+            CACHE_SCHEMA_VERSION.to_string()
+        );
         assert_eq!(metadata["laine_version"], env!("CARGO_PKG_VERSION"));
         assert!(!metadata["created_at"].is_empty());
         assert!(!metadata["last_pruned_at"].is_empty());

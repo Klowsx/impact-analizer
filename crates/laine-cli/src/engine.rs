@@ -25,6 +25,9 @@ use laine_core::openapi::{
     ApiContract, ContractSource, OpenApiExtraction, OpenApiSnapshot, canonical_route_key,
     diff_contracts,
 };
+use laine_core::php_consumer::{
+    PhpConfigMap, PhpExtractContext, PhpFileExtraction, extract_php_config_file, extract_php_file,
+};
 use laine_core::policy::{evaluate_policy, filter_ignored_findings};
 use laine_core::request::HttpRequestEvidence;
 use laine_core::routes::{
@@ -138,7 +141,8 @@ struct CachedConsumerRepo {
 struct ConsumerInputs {
     blobs: BTreeMap<String, Option<String>>,
     candidates: Vec<String>,
-    config_paths: Vec<String>,
+    ts_config_paths: Vec<String>,
+    php_config_paths: Vec<String>,
     source_pool: SourcePool,
 }
 
@@ -176,6 +180,8 @@ struct ConsumerExtraction<'a> {
 #[derive(Serialize, Deserialize)]
 enum InitialBlobFacts {
     Config(ResolverConfig),
+    PhpConfig(PhpConfigMap),
+    Php(PhpFileExtraction),
     Python(PyFileExtraction),
     TypeScript {
         axios: AxiosModuleFacts,
@@ -1130,7 +1136,7 @@ pub fn index_workspace(config_path: &Path) -> Result<IndexSummary> {
     })
 }
 
-// Retain scoped snapshot identities and configs needed for alias resolution.
+// Retain scoped snapshot identities and configs used to resolve imports and HTTP URLs.
 fn load_consumer_inputs(
     git: &GitRepo,
     rev: &str,
@@ -1147,7 +1153,7 @@ fn load_consumer_inputs(
     };
     let scope = service.snapshot_scope();
     let subdir = service.normalized_subdir();
-    let config_paths: Vec<_> = blobs
+    let ts_config_paths: Vec<_> = blobs
         .keys()
         .filter(|file| {
             is_tsconfig_file(file)
@@ -1155,17 +1161,30 @@ fn load_consumer_inputs(
         })
         .cloned()
         .collect();
-    blobs.retain(|file, _| scope.matches(file) || config_paths.binary_search(file).is_ok());
+    blobs.retain(|file, _| scope.matches(file) || ts_config_paths.binary_search(file).is_ok());
+    let php_config_dir = service.scope_path("config");
+    let php_config_paths: Vec<_> = blobs
+        .keys()
+        .filter(|file| {
+            file.rsplit_once('/')
+                .is_some_and(|(dir, _)| dir == php_config_dir)
+                && is_php_config_file(file)
+                && scope.matches(file)
+        })
+        .cloned()
+        .collect();
     let candidates: Vec<_> = blobs
         .keys()
-        .filter(|file| is_analyzable_ts_or_js(file) || is_analyzable_python(file))
+        .filter(|file| {
+            is_analyzable_ts_or_js(file) || is_analyzable_python(file) || is_analyzable_php(file)
+        })
         .cloned()
         .collect();
     let mut source_pool = SourcePool::default();
     if worktree {
         let paths = candidates
             .iter()
-            .chain(&config_paths)
+            .chain(&ts_config_paths)
             .cloned()
             .collect::<Vec<_>>();
         source_pool.contents = git.read_files_batch(rev, &paths)?;
@@ -1180,7 +1199,8 @@ fn load_consumer_inputs(
     Ok(ConsumerInputs {
         blobs,
         candidates,
-        config_paths,
+        ts_config_paths,
+        php_config_paths,
         source_pool,
     })
 }
@@ -1195,7 +1215,8 @@ fn extract_consumer_repo(
     let ConsumerInputs {
         blobs,
         candidates,
-        config_paths,
+        ts_config_paths,
+        php_config_paths,
         mut source_pool,
     } = inputs;
     let clients = config.clients_for_consumer(context.consumer);
@@ -1210,10 +1231,17 @@ fn extract_consumer_repo(
         env: &config.env,
     };
 
-    let plans = config_paths
+    let (php_files, other_files): (Vec<_>, Vec<_>) =
+        candidates.iter().partition(|file| is_analyzable_php(file));
+    let plans = ts_config_paths
         .iter()
         .map(|file| (file.as_str(), "ts_config", ""))
-        .chain(candidates.iter().map(|file| {
+        .chain(
+            php_config_paths
+                .iter()
+                .map(|file| (file.as_str(), "php_config", "")),
+        )
+        .chain(other_files.into_iter().map(|file| {
             let stage = if is_analyzable_python(file) {
                 "py"
             } else {
@@ -1221,9 +1249,11 @@ fn extract_consumer_repo(
             };
             (file.as_str(), stage, "")
         }));
-    let initial = context.blob_stage(&blobs, plans, &mut source_pool, |file, source| {
+    let mut initial = context.blob_stage(&blobs, plans, &mut source_pool, |file, source| {
         if is_tsconfig_file(file) {
             InitialBlobFacts::Config(ResolverConfig::extract(source))
+        } else if is_php_config_file(file) {
+            InitialBlobFacts::PhpConfig(extract_php_config_file(file, source, &config.env))
         } else if is_analyzable_python(file) {
             let mut facts = extract_python_file(file, source, py_context);
             facts.clear_snippets();
@@ -1242,12 +1272,49 @@ fn extract_consumer_repo(
         }
     })?;
 
-    let mut extraction =
-        FileExtraction::from_read_status(&candidates, |file| initial.contains_key(file));
     let mut type_registry = TypeContractRegistry::default();
     let mut axios_modules = BTreeMap::new();
     let mut configs = BTreeMap::new();
     let mut python = BTreeMap::new();
+    let mut php_config = PhpConfigMap::new();
+    // Load config first and tie the PHP stage to the config blobs in this service's scope.
+    for file in &php_config_paths {
+        if let Some(InitialBlobFacts::PhpConfig(values)) = initial.remove(file) {
+            php_config.extend(values);
+        }
+    }
+    let php_config_hash = if php_files.is_empty() {
+        String::new()
+    } else {
+        let identities: Vec<_> = php_config_paths
+            .iter()
+            .map(|file| (file, blobs.get(file).and_then(Option::as_deref)))
+            .collect();
+        fingerprint_json(&(identities, &php_config))?
+    };
+    let php_context = PhpExtractContext {
+        services: &config.services,
+        clients: &clients,
+        env: &config.env,
+        config_values: &php_config,
+    };
+    initial.extend(
+        context.blob_stage(
+            &blobs,
+            php_files
+                .iter()
+                .map(|file| (file.as_str(), "php", php_config_hash.as_str())),
+            &mut source_pool,
+            |file, source| {
+                let mut facts = extract_php_file(file, source, php_context);
+                facts.clear_snippets();
+                InitialBlobFacts::Php(facts)
+            },
+        )?,
+    );
+    let mut extraction =
+        FileExtraction::from_read_status(&candidates, |file| initial.contains_key(file));
+    let mut php = BTreeMap::new();
     for (file, facts) in initial {
         match facts {
             InitialBlobFacts::Config(config) => {
@@ -1256,6 +1323,13 @@ fn extract_consumer_repo(
             InitialBlobFacts::Python(facts) => {
                 python.insert(file, facts);
             }
+            InitialBlobFacts::Php(facts) => {
+                if facts.incomplete {
+                    extraction.record_parse_failure(&file);
+                }
+                php.insert(file, facts);
+            }
+            InitialBlobFacts::PhpConfig(_) => {}
             InitialBlobFacts::TypeScript { axios, contracts } => {
                 if let Some(module) = contracts {
                     type_registry.insert(file.clone(), *module);
@@ -1307,6 +1381,42 @@ fn extract_consumer_repo(
     let mut summaries = BTreeMap::new();
     let mut ts_facts = ts_facts;
     for file_path in &candidates {
+        if let Some(extracted) = php.remove(file_path) {
+            consumes.extend(extracted.calls.into_iter().map(|call| CachedConsumeEdge {
+                file: file_path.clone(),
+                target_service: call.service,
+                method: call.method,
+                normalized_path: call.normalized_path,
+                line: call.line,
+                request: call.request,
+            }));
+            field_reads.extend(
+                extracted
+                    .field_reads
+                    .into_iter()
+                    .map(|read| CachedFieldReadEdge {
+                        file: file_path.clone(),
+                        target_service: read.service,
+                        method: read.method,
+                        normalized_path: read.normalized_path,
+                        field_path: read.field_path,
+                        line: read.line,
+                        call_file: file_path.clone(),
+                        call_line: read.call_line,
+                        confidence: Confidence::Confirmed,
+                        custom_trace: Vec::new(),
+                    }),
+            );
+            unresolved_calls.extend(extracted.unresolved_calls.into_iter().map(|call| {
+                CachedUnresolvedCall {
+                    file: file_path.clone(),
+                    line: call.line,
+                    reason: call.reason,
+                }
+            }));
+            continue;
+        }
+
         if let Some(extracted) = python.remove(file_path) {
             for call in &extracted.calls {
                 consumes.push(CachedConsumeEdge {
@@ -2000,6 +2110,41 @@ fn is_analyzable_python(path: &str) -> bool {
     }
 
     true
+}
+
+// Select PHP files while skipping hidden paths and generated or vendored directories.
+fn is_analyzable_php(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    let (directories, filename) = lower.rsplit_once('/').unwrap_or(("", &lower));
+    if !filename.ends_with(".php") || filename.starts_with('.') {
+        return false;
+    }
+    let mut previous = "";
+    for directory in directories.split('/') {
+        if directory.starts_with('.')
+            || matches!(
+                directory,
+                "vendor" | "storage" | "node_modules" | "public" | "dist" | "build"
+            )
+            || (previous == "bootstrap" && directory == "cache")
+        {
+            return false;
+        }
+        previous = directory;
+    }
+    true
+}
+
+// Recognize direct Laravel config files at the root of a project.
+fn is_php_config_file(file: &str) -> bool {
+    let Some((parent, name)) = file.rsplit_once('/') else {
+        return false;
+    };
+    parent.rsplit('/').next() == Some("config")
+        && name
+            .strip_suffix(".php")
+            .is_some_and(|stem| !stem.is_empty())
+        && is_analyzable_php(file)
 }
 
 fn is_tsconfig_file(path: &str) -> bool {

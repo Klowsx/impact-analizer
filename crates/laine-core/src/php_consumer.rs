@@ -44,6 +44,7 @@ pub struct PhpFieldRead {
     pub normalized_path: String,
     pub field_path: String,
     pub line: usize,
+    pub call_line: usize,
     pub snippet: String,
 }
 
@@ -59,6 +60,7 @@ pub struct PhpFileExtraction {
     pub calls: Vec<PhpHttpCall>,
     pub field_reads: Vec<PhpFieldRead>,
     pub unresolved_calls: Vec<PhpUnresolvedCall>,
+    pub incomplete: bool,
 }
 
 impl PhpFileExtraction {
@@ -337,6 +339,7 @@ fn tokenize<'a>(
                 return None;
             } else {
                 // Keep complete top-level statements before an incomplete group.
+                *offset = start;
                 return Some(tokens);
             }
             start + 1
@@ -999,13 +1002,17 @@ pub fn extract_php_file(
     ctx: PhpExtractContext<'_>,
 ) -> PhpFileExtraction {
     let clean = clean_source(source);
-    let tokens = tokenize(&clean, &mut 0, &mut 1, None, 0).unwrap_or_default();
+    let mut offset = 0;
+    let tokens = tokenize(&clean, &mut offset, &mut 1, None, 0).unwrap_or_default();
     let mut extractor = Extractor {
         ctx,
         lines: source.lines().collect(),
         aliases: BTreeMap::new(),
         reads: BTreeSet::new(),
-        result: PhpFileExtraction::default(),
+        result: PhpFileExtraction {
+            incomplete: offset < clean.len(),
+            ..PhpFileExtraction::default()
+        },
     };
     extractor.visit_block(&tokens, &mut Bindings::new(), &Bindings::new());
     extractor.result.calls.sort_by_key(|call| call.line);
@@ -1584,6 +1591,7 @@ impl<'a> Extractor<'a, '_> {
             normalized_path: call.normalized_path.clone(),
             field_path: response.path.clone(),
             line,
+            call_line: call.line,
             snippet: self.snippet(line),
         });
     }

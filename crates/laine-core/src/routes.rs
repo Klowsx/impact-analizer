@@ -66,7 +66,7 @@ impl RouteMountGraph {
         self.operations.push((target, operation));
     }
 
-    /// Registra un montaje con prefijo conocido para expandir las rutas del router.
+    /// Registers a mount with a known prefix so the router's routes can be expanded.
     pub fn add_mount(
         &mut self,
         parent: RouteTarget,
@@ -83,7 +83,7 @@ impl RouteMountGraph {
         });
     }
 
-    /// Registra el montaje dinámico sin publicar rutas con un prefijo supuesto.
+    /// Records a dynamic mount without publishing routes under a guessed prefix.
     pub fn add_unresolved_mount(
         &mut self,
         parent: RouteTarget,
@@ -108,7 +108,7 @@ impl RouteMountGraph {
             .insert(line);
     }
 
-    /// Expande las rutas con prefijos conocidos y registra los montajes incompletos.
+    /// Expands routes with known prefixes and records incomplete mounts.
     pub fn resolve(
         mut self,
         service: &str,
@@ -186,7 +186,7 @@ impl RouteMountGraph {
         }
     }
 
-    /// Recorre los montajes hasta la raíz y conserva las cadenas de prefijo desconocido.
+    /// Walks mounts to the root and preserves mount chains with unknown prefixes.
     fn prefixes<'a>(
         &'a self,
         target: &'a RouteTarget,

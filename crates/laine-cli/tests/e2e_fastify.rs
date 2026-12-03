@@ -52,7 +52,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    // Crea repositorios aislados y escribe la configuración del productor.
+    // Creates isolated repositories and writes the producer configuration.
     fn new(options: &str, route_options: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -127,12 +127,12 @@ path = "web"
         .unwrap()
     }
 
-    // Ejecuta Laine con un registro aislado y comprueba que termine correctamente.
+    // Runs Laine with an isolated registry and checks that it succeeds.
     fn cli(&self, args: &[&str]) -> String {
         self.cli_with_status(args, 0)
     }
 
-    // Ejecuta Laine y compara su código de salida con el esperado.
+    // Runs Laine and checks its exit code against the expected value.
     fn cli_with_status(&self, args: &[&str], expected_status: i32) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_laine"))
             .current_dir(&self.root)
@@ -454,7 +454,7 @@ paths:
     );
 }
 
-// Comprueba que OpenAPI mantiene la cobertura aunque Fastify use un esquema dinámico.
+// Checks that OpenAPI preserves coverage when Fastify uses a dynamic schema.
 #[test]
 fn ignores_dynamic_fastify_schemas_when_openapi_is_authoritative() {
     let fixture = Fixture::new(r#"openapi = "openapi.yaml""#, "");
@@ -517,7 +517,7 @@ paths:
         "{validation}"
     );
 
-    // Un problema en la declaración de la ruta sigue afectando la cobertura.
+    // A route declaration problem still affects coverage.
     fixture.write(
         "api/app.ts",
         &app.replace("'/users'", "process.env.USERS_PATH"),
@@ -539,7 +539,7 @@ paths:
     );
 }
 
-// Comprueba el contrato de una ruta auxiliar montada con prefijo y su diagnóstico sin montaje.
+// Checks a helper route's contract when mounted with a prefix and its diagnostic when unmounted.
 #[test]
 fn analyzes_typed_helper_contracts_and_reports_lost_mounts() {
     let fixture = Fixture::new("", r#"files = ["users.ts"]"#);
@@ -583,7 +583,7 @@ function registerUsers(app: FastifyInstance) {
             && diagnostic.code == ExtractionFailure::RouteDeclarationUnresolved));
 }
 
-// Verifica que dos fixtures simultáneos tengan repositorios temporales distintos.
+// Checks that concurrent fixtures use separate temporary repositories.
 #[test]
 fn creates_distinct_fixtures_in_parallel() {
     let fixtures = std::thread::scope(|scope| {
@@ -641,7 +641,7 @@ fn reports_incomplete_schemas_and_mounts_without_false_removals() {
     );
 }
 
-// Detecta Fastify desde ambas secciones y valida el registro explícito por CLI.
+// Detects Fastify in both dependency sections and checks explicit CLI registration.
 #[test]
 fn discovers_and_validates_fastify_workspaces() {
     let fixture = Fixture::new("", "");

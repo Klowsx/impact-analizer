@@ -1152,7 +1152,7 @@ fn detect_openapi_file(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
-// Detecta el framework y la configuración de rutas a partir de los archivos del proyecto.
+// Detects the framework and route configuration from project files.
 fn detect_backend_framework(
     repo_root: &Path,
 ) -> (Option<RouteFramework>, Vec<PathBuf>, Option<String>) {
@@ -1181,7 +1181,7 @@ fn detect_backend_framework(
     if let Ok(raw_pkg) = fs::read_to_string(repo_root.join("package.json"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw_pkg)
     {
-        // Primero busca frameworks en las dependencias de producción.
+        // Look for frameworks in production dependencies first.
         for group in ["dependencies", "devDependencies"] {
             for (package, framework) in [
                 ("express", RouteFramework::Express),
@@ -1650,7 +1650,7 @@ export function reset() {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    // Verifica que Express de desarrollo no oculte Fastify de producción.
+    // Checks that a development dependency on Express does not hide a production dependency on Fastify.
     #[test]
     fn detects_production_backend_before_development_backend() {
         let tmp = std::env::temp_dir().join(format!(

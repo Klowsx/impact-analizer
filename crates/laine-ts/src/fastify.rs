@@ -170,7 +170,7 @@ struct ModuleFacts<'a> {
 }
 
 impl ModuleFacts<'_> {
-    /// Registra los parámetros que reciben la instancia en plugins y funciones auxiliares.
+    /// Records parameters that receive the instance in plugins and helpers.
     fn record_parameters(&mut self, offset: u32, params: &FormalParameters<'_>) {
         for (index, parameter) in params.items.iter().enumerate() {
             let Some(id) = parameter.pattern.get_binding_identifier() else {
@@ -199,7 +199,7 @@ enum FastifyType {
     Plugin,
 }
 
-/// Identifica los tipos de Fastify, incluidos los genéricos y los alias importados.
+/// Recognizes Fastify types, including generic types and imported aliases.
 fn fastify_type(
     annotation: Option<&TSTypeAnnotation<'_>>,
     symbols: &ModuleSymbols,
@@ -226,7 +226,7 @@ fn fastify_type(
 }
 
 impl<'a> Visit<'a> for ModuleFacts<'a> {
-    /// Indexa constantes, enlaces CommonJS y variables con tipos de Fastify.
+    /// Indexes constants, CommonJS bindings, and Fastify-typed variables.
     fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
         let declaration = self.alloc(declaration);
         for binding in &declaration.declarations {
@@ -274,7 +274,7 @@ impl<'a> Visit<'a> for ModuleFacts<'a> {
         walk::walk_variable_declaration(self, declaration);
     }
 
-    /// Indexa las funciones declaradas y sus parámetros de Fastify.
+    /// Indexes function declarations and their Fastify parameters.
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         let function = self.alloc(function);
         if let Some(id) = &function.id {
@@ -285,7 +285,7 @@ impl<'a> Visit<'a> for ModuleFacts<'a> {
         walk::walk_function(self, function, flags);
     }
 
-    /// Indexa los parámetros de Fastify en funciones flecha.
+    /// Indexes Fastify parameters in arrow functions.
     fn visit_arrow_function_expression(
         &mut self,
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
@@ -329,7 +329,7 @@ impl<'a> Visit<'a> for ModuleFacts<'a> {
         walk::walk_assignment_expression(self, assignment);
     }
 
-    /// Guarda las llamadas para resolver aplicaciones, montajes y rutas después de indexar el módulo.
+    /// Collects calls so apps, mounts, and routes can be resolved after indexing the module.
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let call = self.alloc(call);
         self.calls.push(call);
@@ -533,7 +533,7 @@ impl<'a> Project<'a> {
         })
     }
 
-    /// Identifica una instancia creada por Fastify, aunque todavía no tenga rutas.
+    /// Recognizes Fastify instances even before routes are declared.
     fn application(&self, file: &'a str, call: &CallExpression<'a>) -> Option<RouteTarget> {
         self.package_value(
             Site::new(file, &call.callee),
@@ -543,7 +543,7 @@ impl<'a> Project<'a> {
         .then(|| (file.to_owned(), format!("<fastify@{}>", call.span.start)))
     }
 
-    /// Resuelve el receptor a través de alias, parámetros y proveedores de tipos.
+    /// Resolves the receiver through aliases, parameters, and type providers.
     fn receiver(&self, mut site: Site<'a>) -> Option<RouteTarget> {
         let mut typed_target = None;
         for _ in 0..MAX_SCHEMA_DEPTH {
@@ -576,7 +576,7 @@ impl<'a> Project<'a> {
         typed_target
     }
 
-    /// Resuelve la función de un plugin, incluso si está envuelta en fastify-plugin.
+    /// Resolves plugin functions, including those wrapped in `fastify-plugin`.
     fn plugin(&self, mut site: Site<'a>) -> Option<(&'a str, u32)> {
         for _ in 0..MAX_SCHEMA_DEPTH {
             site = self.resolve_value(site)?;
@@ -700,7 +700,7 @@ fn properties<'a>(
 }
 
 impl<'a> Project<'a> {
-    /// Expande los montajes y asocia cada ruta resuelta con su contrato original.
+    /// Expands mounts and maps each resolved route to its original contract.
     fn extract(
         &self,
         service: &str,
@@ -723,7 +723,7 @@ impl<'a> Project<'a> {
             })
             .collect();
 
-        // Registra los receptores tipados incluso cuando no tienen un montaje conocido.
+        // Record typed receivers even when they have no known mount.
         for target in typed_plugins
             .iter()
             .map(|&(file, offset)| plugin_target(file, offset))
@@ -763,7 +763,7 @@ impl<'a> Project<'a> {
                     continue;
                 }
 
-                // Una llamada directa pasa la instancia al parámetro sin agregar prefijo.
+                // A direct call passes the instance to the parameter without adding a prefix.
                 if !call.arguments.is_empty()
                     && let Some((callee_file, offset)) = self.plugin(Site::new(file, &call.callee))
                 {
@@ -873,7 +873,7 @@ impl<'a> Project<'a> {
                 return false;
             };
             route.snippet = self.modules[route.file.as_str()].snippet(route.line);
-            // Evalúa el esquema una sola vez y solo si la ruta tiene un prefijo resuelto.
+            // Evaluate the schema once, and only if the route has a resolved prefix.
             let endpoint = endpoint.get_or_insert_with(|| {
                 self.endpoint(file, *span, *options, &mut schema_diagnostics)
             });
@@ -898,7 +898,7 @@ impl<'a> Project<'a> {
         }
     }
 
-    /// Lee el destino y prefijo de un registro de plugin.
+    /// Reads the target and prefix of a plugin registration.
     fn registration(&self, file: &'a str, call: &'a CallExpression<'a>) -> FastifyCall<'a> {
         let child = argument(call, 0).and_then(|plugin| self.plugin(Site::new(file, plugin)));
         let prefix = if call.arguments.len() < 2 {
@@ -1505,7 +1505,7 @@ impl<'a> SchemaEvaluator<'_, 'a> {
         Ok(shape)
     }
 
-    /// Aplica los modificadores de Zod que afectan al esquema inferido.
+    /// Applies Zod modifiers that affect the inferred schema.
     fn zod_method(
         &mut self,
         site: Site<'a>,
@@ -1568,7 +1568,7 @@ impl<'a> SchemaEvaluator<'_, 'a> {
                     }
                 }
             }
-            // Las validaciones y los metadatos conservan el tipo y la estructura.
+            // Validation and metadata preserve the type and structure.
             "min" | "max" | "length" | "email" | "uuid" | "url" | "regex" | "trim"
             | "toLowerCase" | "toUpperCase" | "nonempty" | "positive" | "negative"
             | "nonnegative" | "nonpositive" | "finite" | "safe" | "multipleOf" | "step" | "gt"
@@ -2020,7 +2020,7 @@ module.exports = { routes: fastifyPlugin(function (app) {
         );
     }
 
-    /// Comprueba que los plugins tipados se montan una sola vez con el prefijo declarado.
+    /// Checks that typed plugins are mounted once with the declared prefix.
     #[test]
     fn mounts_typed_plugins_without_standalone_duplicates() {
         let app = r#"import users, { audit } from './plugins';
@@ -2049,7 +2049,7 @@ export const audit: FastifyPluginAsync = async app => app.get('/events', handler
         assert_eq!(extracted.contract.endpoints.len(), 2);
     }
 
-    /// Comprueba que las llamadas directas heredan el prefijo de la instancia que reciben.
+    /// Checks that direct calls inherit the prefix of the instance they receive.
     #[test]
     fn binds_direct_helpers_to_the_callers_instance() {
         let app = r#"import { registerUserRoutes, registerStatus } from './helpers';
@@ -2074,7 +2074,7 @@ export const registerStatus = (handler, app: FastifyInstance) => app.get('/statu
         assert_eq!(paths, ["/v1/users", "/v1/status"]);
     }
 
-    /// Verifica el comportamiento del grafo para plugins sin montar y para instancias externas.
+    /// Checks how the graph handles unmounted plugins and external instances.
     #[test]
     fn reports_unmounted_typed_receivers_with_an_app_or_an_explicit_file_list() {
         let plugins = r#"export default async function users(app: FastifyInstance) {
@@ -2110,7 +2110,7 @@ other.get('/other', handler);"#;
         }
     }
 
-    /// Conserva el montaje estático cuando el mismo plugin también tiene un prefijo dinámico.
+    /// Preserves a static mount when the same plugin also has a dynamic prefix.
     #[test]
     fn keeps_only_resolved_mounts_of_a_typed_plugin() {
         let source = r#"export const users: FastifyPluginAsync = async app => {
@@ -2372,7 +2372,7 @@ app.post('/zod', { schema: { body: common, query: reduced, response: { 200: comm
         assert!(changes.iter().any(|change| matches!(change, ContractChange::ResponseFieldMadeOptional { field_path, .. } if field_path == "maybe")));
     }
 
-    /// Comprueba que las validaciones conservan los tipos y las transformaciones quedan incompletas.
+    /// Checks that validation preserves types and leaves transforms incomplete.
     #[test]
     fn preserves_zod_types_through_validation_and_metadata_chains() {
         let app = r#"import { z } from 'zod';

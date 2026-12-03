@@ -1152,7 +1152,7 @@ fn detect_openapi_file(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
-// Infers the producer framework and its route defaults from project files.
+// Detecta el framework y la configuración de rutas a partir de los archivos del proyecto.
 fn detect_backend_framework(
     repo_root: &Path,
 ) -> (Option<RouteFramework>, Vec<PathBuf>, Option<String>) {
@@ -1181,15 +1181,15 @@ fn detect_backend_framework(
     if let Ok(raw_pkg) = fs::read_to_string(repo_root.join("package.json"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw_pkg)
     {
-        for (package, framework) in [
-            ("express", RouteFramework::Express),
-            ("fastify", RouteFramework::Fastify),
-        ] {
-            if ["dependencies", "devDependencies"]
-                .iter()
-                .any(|group| json.get(group).and_then(|deps| deps.get(package)).is_some())
-            {
-                return (Some(framework), Vec::new(), None);
+        // Primero busca frameworks en las dependencias de producción.
+        for group in ["dependencies", "devDependencies"] {
+            for (package, framework) in [
+                ("express", RouteFramework::Express),
+                ("fastify", RouteFramework::Fastify),
+            ] {
+                if json.get(group).and_then(|deps| deps.get(package)).is_some() {
+                    return (Some(framework), Vec::new(), None);
+                }
             }
         }
     }
@@ -1648,6 +1648,26 @@ export function reset() {
         assert_eq!(cfg.clients[0].path_prefix.as_deref(), Some("/api"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifica que Express de desarrollo no oculte Fastify de producción.
+    #[test]
+    fn detects_production_backend_before_development_backend() {
+        let tmp = std::env::temp_dir().join(format!(
+            "laine-ws-framework-priority-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest = tmp.join("package.json");
+        fs::write(
+            &manifest,
+            r#"{"dependencies":{"fastify":"^5"},"devDependencies":{"express":"^5"}}"#,
+        )
+        .unwrap();
+        let detected = detect_backend_framework(&tmp);
+        fs::remove_file(manifest).unwrap();
+        fs::remove_dir(tmp).unwrap();
+        assert_eq!(detected, (Some(RouteFramework::Fastify), Vec::new(), None));
     }
 
     // Verify that edits preserve overrides and prune mappings for removed repositories.

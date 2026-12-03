@@ -14,7 +14,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     ArrayExpressionElement, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression,
     ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression, FormalParameters, Function,
-    IdentifierReference, ObjectExpression, ObjectPropertyKind, VariableDeclaration,
+    IdentifierReference, ObjectExpression, ObjectPropertyKind, TSType, TSTypeAnnotation,
+    TSTypeName, VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -162,26 +163,87 @@ struct ModuleFacts<'a> {
     cjs_exports: BTreeMap<String, Value<'a>>,
     default_export: Option<Value<'a>>,
     first_parameters: BTreeMap<u32, u32>,
+    typed_receivers: BTreeMap<u32, u32>,
+    typed_parameters: BTreeMap<u32, Vec<(usize, u32)>>,
+    typed_plugins: Vec<&'a Expression<'a>>,
     calls: Vec<&'a CallExpression<'a>>,
 }
 
 impl ModuleFacts<'_> {
-    /// Records the binding of a function's first parameter for later plugin mounts.
-    fn record_parameter(&mut self, offset: u32, params: &FormalParameters<'_>) {
-        if let Some(id) = params
-            .items
-            .first()
-            .and_then(|p| p.pattern.get_binding_identifier())
-        {
-            self.first_parameters.insert(id.span.start, offset);
+    /// Registra los parámetros que reciben la instancia en plugins y funciones auxiliares.
+    fn record_parameters(&mut self, offset: u32, params: &FormalParameters<'_>) {
+        for (index, parameter) in params.items.iter().enumerate() {
+            let Some(id) = parameter.pattern.get_binding_identifier() else {
+                continue;
+            };
+            if index == 0 {
+                self.first_parameters.insert(id.span.start, offset);
+            }
+            if fastify_type(parameter.type_annotation.as_deref(), &self.symbols)
+                == Some(FastifyType::Instance)
+            {
+                let target = if index == 0 { offset } else { id.span.start };
+                self.typed_receivers.insert(id.span.start, target);
+                self.typed_parameters
+                    .entry(offset)
+                    .or_default()
+                    .push((index, target));
+            }
         }
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum FastifyType {
+    Instance,
+    Plugin,
+}
+
+/// Identifica los tipos de Fastify, incluidos los genéricos y los alias importados.
+fn fastify_type(
+    annotation: Option<&TSTypeAnnotation<'_>>,
+    symbols: &ModuleSymbols,
+) -> Option<FastifyType> {
+    let TSType::TSTypeReference(reference) = &annotation?.type_annotation else {
+        return None;
+    };
+    let name = match &reference.type_name {
+        TSTypeName::IdentifierReference(id) => symbols
+            .imports
+            .get(id.name.as_str())
+            .map_or(id.name.as_str(), |import| import.name.as_str()),
+        TSTypeName::QualifiedName(name) => name.right.name.as_str(),
+        _ => return None,
+    };
+    match name {
+        "FastifyInstance" => Some(FastifyType::Instance),
+        "FastifyPluginAsync"
+        | "FastifyPluginCallback"
+        | "FastifyPluginAsyncTypebox"
+        | "FastifyPluginCallbackTypebox" => Some(FastifyType::Plugin),
+        _ => None,
+    }
+}
+
 impl<'a> Visit<'a> for ModuleFacts<'a> {
-    /// Indexes constants and CommonJS bindings by their lexical declaration.
+    /// Indexa constantes, enlaces CommonJS y variables con tipos de Fastify.
     fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
         let declaration = self.alloc(declaration);
+        for binding in &declaration.declarations {
+            match fastify_type(binding.type_annotation.as_deref(), &self.symbols) {
+                Some(FastifyType::Instance) => {
+                    if let Some(id) = binding.id.get_binding_identifier() {
+                        self.typed_receivers.insert(id.span.start, id.span.start);
+                    }
+                }
+                Some(FastifyType::Plugin) => {
+                    if let Some(init) = &binding.init {
+                        self.typed_plugins.push(init);
+                    }
+                }
+                None => {}
+            }
+        }
         if declaration.kind.is_const() {
             for binding in &declaration.declarations {
                 let Some(init) = &binding.init else { continue };
@@ -212,23 +274,23 @@ impl<'a> Visit<'a> for ModuleFacts<'a> {
         walk::walk_variable_declaration(self, declaration);
     }
 
-    /// Indexes named functions and their first parameters.
+    /// Indexa las funciones declaradas y sus parámetros de Fastify.
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
         let function = self.alloc(function);
         if let Some(id) = &function.id {
             self.bindings
                 .insert(id.span.start, Value::Function(function));
         }
-        self.record_parameter(function.span.start, &function.params);
+        self.record_parameters(function.span.start, &function.params);
         walk::walk_function(self, function, flags);
     }
 
-    /// Indexes an arrow plugin's first parameter.
+    /// Indexa los parámetros de Fastify en funciones flecha.
     fn visit_arrow_function_expression(
         &mut self,
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
-        self.record_parameter(arrow.span.start, &arrow.params);
+        self.record_parameters(arrow.span.start, &arrow.params);
         walk::walk_arrow_function_expression(self, arrow);
     }
 
@@ -267,14 +329,10 @@ impl<'a> Visit<'a> for ModuleFacts<'a> {
         walk::walk_assignment_expression(self, assignment);
     }
 
-    /// Retains Fastify-shaped calls for lexical receiver resolution after indexing the module.
+    /// Guarda las llamadas para resolver aplicaciones, montajes y rutas después de indexar el módulo.
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let call = self.alloc(call);
-        if let Some((_, name)) = member(&call.callee)
-            && (matches!(name, "register" | "route") || HttpMethod::parse(name).is_some())
-        {
-            self.calls.push(call);
-        }
+        self.calls.push(call);
         walk::walk_call_expression(self, call);
     }
 }
@@ -475,42 +533,51 @@ impl<'a> Project<'a> {
         })
     }
 
-    /// Finds the Fastify instance or first plugin parameter behind a receiver.
-    fn receiver(&self, mut site: Site<'a>) -> Option<(RouteTarget, bool)> {
-        for _ in 0..MAX_SCHEMA_DEPTH {
-            site = self.resolve_value(site)?;
-            match site.expression()? {
-                Expression::CallExpression(call) => {
-                    if let Some((receiver, "withTypeProvider")) = member(&call.callee) {
-                        site = Site::new(site.file, receiver);
-                    } else {
-                        return self
-                            .package_value(
-                                Site::new(site.file, &call.callee),
-                                &["fastify"],
-                                &["default", "fastify", "Fastify"],
-                            )
-                            .then(|| {
-                                (
-                                    (site.file.into(), format!("<fastify@{}>", call.span.start)),
-                                    true,
-                                )
-                            });
-                    }
-                }
-                Expression::Identifier(id) => {
-                    let module = &self.modules[site.file];
-                    let offset = module.facts.first_parameters.get(&module.binding(id)?)?;
-                    return Some((plugin_target(site.file, *offset), false));
-                }
-                _ => return None,
-            }
-        }
-        None
+    /// Identifica una instancia creada por Fastify, aunque todavía no tenga rutas.
+    fn application(&self, file: &'a str, call: &CallExpression<'a>) -> Option<RouteTarget> {
+        self.package_value(
+            Site::new(file, &call.callee),
+            &["fastify"],
+            &["default", "fastify", "Fastify"],
+        )
+        .then(|| (file.to_owned(), format!("<fastify@{}>", call.span.start)))
     }
 
-    /// Unwraps fastify-plugin decorators and resolves a registration to its defining function.
-    fn plugin(&self, mut site: Site<'a>) -> Option<RouteTarget> {
+    /// Resuelve el receptor a través de alias, parámetros y proveedores de tipos.
+    fn receiver(&self, mut site: Site<'a>) -> Option<RouteTarget> {
+        let mut typed_target = None;
+        for _ in 0..MAX_SCHEMA_DEPTH {
+            let Some(expression) = site.expression() else {
+                break;
+            };
+            if let Expression::Identifier(id) = expression {
+                let module = &self.modules[site.file];
+                if let Some(binding) = module.binding(id) {
+                    if let Some(offset) = module.facts.first_parameters.get(&binding) {
+                        return Some(plugin_target(site.file, *offset));
+                    }
+                    if let Some(offset) = module.facts.typed_receivers.get(&binding) {
+                        typed_target = Some(plugin_target(site.file, *offset));
+                    }
+                }
+            }
+            if let Some(next) = self.binding_value(site) {
+                site = next;
+            } else if let Expression::CallExpression(call) = expression {
+                if let Some((receiver, "withTypeProvider")) = member(&call.callee) {
+                    site = Site::new(site.file, receiver);
+                } else {
+                    return self.application(site.file, call).or(typed_target);
+                }
+            } else {
+                break;
+            }
+        }
+        typed_target
+    }
+
+    /// Resuelve la función de un plugin, incluso si está envuelta en fastify-plugin.
+    fn plugin(&self, mut site: Site<'a>) -> Option<(&'a str, u32)> {
         for _ in 0..MAX_SCHEMA_DEPTH {
             site = self.resolve_value(site)?;
             match site.value {
@@ -518,14 +585,14 @@ impl<'a> Project<'a> {
                     return function
                         .body
                         .as_ref()
-                        .map(|_| plugin_target(site.file, function.span.start));
+                        .map(|_| (site.file, function.span.start));
                 }
                 Value::Expression(_) => match site.expression()? {
                     Expression::ArrowFunctionExpression(arrow) => {
-                        return Some(plugin_target(site.file, arrow.span.start));
+                        return Some((site.file, arrow.span.start));
                     }
                     Expression::FunctionExpression(function) => {
-                        return Some(plugin_target(site.file, function.span.start));
+                        return Some((site.file, function.span.start));
                     }
                     Expression::CallExpression(call)
                         if self.package_value(
@@ -605,6 +672,12 @@ struct Property<'a> {
     span: Span,
 }
 
+enum FastifyCall<'a> {
+    Route(&'a str),
+    Mount(RouteTarget, Option<&'a str>),
+    UnresolvedMount,
+}
+
 /// Enumerates static properties and reports the spans of unsupported dynamic keys or spreads.
 fn properties<'a>(
     object: &'a ObjectExpression<'a>,
@@ -627,7 +700,7 @@ fn properties<'a>(
 }
 
 impl<'a> Project<'a> {
-    /// Expands mounted operations and carries their original contracts to each resolved path.
+    /// Expande los montajes y asocia cada ruta resuelta con su contrato original.
     fn extract(
         &self,
         service: &str,
@@ -638,53 +711,115 @@ impl<'a> Project<'a> {
         let mut calls: BTreeMap<RouteTarget, Vec<_>> = BTreeMap::new();
         let mut pending = VecDeque::new();
         let mut scheduled = BTreeSet::new();
+        let typed_plugins: BTreeSet<_> = self
+            .modules
+            .iter()
+            .flat_map(|(&file, module)| {
+                module
+                    .facts
+                    .typed_plugins
+                    .iter()
+                    .filter_map(move |init| self.plugin(Site::new(file, init)))
+            })
+            .collect();
+
+        // Registra los receptores tipados incluso cuando no tienen un montaje conocido.
+        for target in typed_plugins
+            .iter()
+            .map(|&(file, offset)| plugin_target(file, offset))
+            .chain(self.modules.iter().flat_map(|(&file, module)| {
+                module
+                    .facts
+                    .typed_receivers
+                    .values()
+                    .map(move |&offset| plugin_target(file, offset))
+            }))
+        {
+            if scheduled.insert(target.clone()) {
+                graph.add_router(target.clone(), Some(String::new()), 0);
+                pending.push_back(target);
+            }
+        }
+
         for (&file, module) in &self.modules {
             for &call in &module.facts.calls {
-                let Some((receiver, name)) = member(&call.callee) else {
+                if let Some(target) = self.application(file, call) {
+                    if scheduled.insert(target.clone()) {
+                        graph.add_application(target.clone());
+                        pending.push_back(target);
+                    }
                     continue;
-                };
-                let Some((target, application)) = self.receiver(Site::new(file, receiver)) else {
-                    continue;
-                };
-                if application && scheduled.insert(target.clone()) {
-                    graph.add_application(target.clone());
-                    pending.push_back(target.clone());
                 }
-                calls.entry(target).or_default().push((file, call, name));
+                if let Some((receiver, name)) = member(&call.callee)
+                    && (matches!(name, "register" | "route") || HttpMethod::parse(name).is_some())
+                    && let Some(target) = self.receiver(Site::new(file, receiver))
+                {
+                    let kind = if name == "register" {
+                        self.registration(file, call)
+                    } else {
+                        FastifyCall::Route(name)
+                    };
+                    calls.entry(target).or_default().push((file, call, kind));
+                    continue;
+                }
+
+                // Una llamada directa pasa la instancia al parámetro sin agregar prefijo.
+                if !call.arguments.is_empty()
+                    && let Some((callee_file, offset)) = self.plugin(Site::new(file, &call.callee))
+                {
+                    let parameters = self.modules[callee_file]
+                        .facts
+                        .typed_parameters
+                        .get(&offset)
+                        .into_iter()
+                        .flatten()
+                        .copied();
+                    let contextual = typed_plugins
+                        .contains(&(callee_file, offset))
+                        .then_some((0, offset));
+                    for (index, target) in parameters.chain(contextual).collect::<BTreeSet<_>>() {
+                        if let Some(parent) = argument(call, index)
+                            .and_then(|arg| self.receiver(Site::new(file, arg)))
+                        {
+                            let mount =
+                                FastifyCall::Mount(plugin_target(callee_file, target), Some(""));
+                            calls.entry(parent).or_default().push((file, call, mount));
+                        }
+                    }
+                }
             }
         }
 
         let mut operations = Vec::new();
         let mut schema_diagnostics = Vec::new();
         while let Some(target) = pending.pop_front() {
-            for &(file, call, name) in calls.get(&target).into_iter().flatten() {
+            for &(file, call, ref kind) in calls.get(&target).into_iter().flatten() {
                 let line = self.modules[file].position(call.span.start).0;
-                if name == "register" {
-                    let child =
-                        argument(call, 0).and_then(|plugin| self.plugin(Site::new(file, plugin)));
-                    let prefix = if call.arguments.len() < 2 {
-                        Some("")
-                    } else {
-                        argument(call, 1)
-                            .and_then(|options| self.registration_prefix(Site::new(file, options)))
-                    };
-                    if let (Some(child), Some(prefix)) = (child, prefix) {
-                        graph.add_router(child.clone(), Some(String::new()), line);
+                let name = match kind {
+                    FastifyCall::Route(name) => name,
+                    FastifyCall::Mount(child, Some(prefix)) => {
                         graph.add_mount(
                             target.clone(),
                             child.clone(),
-                            prefix.to_owned(),
+                            (*prefix).into(),
                             file,
                             line,
                         );
                         if scheduled.insert(child.clone()) {
-                            pending.push_back(child);
+                            graph.add_router(child.clone(), Some(String::new()), line);
+                            pending.push_back(child.clone());
                         }
-                    } else {
-                        graph.mark_unresolved(file, line);
+                        continue;
                     }
-                    continue;
-                }
+                    FastifyCall::Mount(child, None) => {
+                        graph.add_unresolved_mount(target.clone(), child.clone(), file, line);
+                        continue;
+                    }
+                    FastifyCall::UnresolvedMount => {
+                        graph.mark_unresolved(file, line);
+                        continue;
+                    }
+                };
                 let Some(route) = self.route(file, call, name) else {
                     graph.mark_unresolved(file, line);
                     continue;
@@ -706,13 +841,8 @@ impl<'a> Project<'a> {
                 if route.methods.is_empty() {
                     continue;
                 }
-                let endpoint = if route_files.is_empty() || route_files.contains(file) {
-                    self.endpoint(file, call.span, route.options, &mut schema_diagnostics)
-                } else {
-                    EndpointContract::default()
-                };
                 let operation = operations.len();
-                operations.push(endpoint);
+                operations.push((file, call.span, route.options, None::<EndpointContract>));
                 for method in route.methods {
                     graph.add_operation(
                         target.clone(),
@@ -736,12 +866,21 @@ impl<'a> Project<'a> {
                 contract.mark_path_incomplete(&route.endpoint.normalized_path);
                 return false;
             }
-            let index: usize = route.snippet.parse().expect("Fastify operation index");
+            let Ok(index) = route.snippet.parse::<usize>() else {
+                return false;
+            };
+            let Some((file, span, options, endpoint)) = operations.get_mut(index) else {
+                return false;
+            };
             route.snippet = self.modules[route.file.as_str()].snippet(route.line);
+            // Evalúa el esquema una sola vez y solo si la ruta tiene un prefijo resuelto.
+            let endpoint = endpoint.get_or_insert_with(|| {
+                self.endpoint(file, *span, *options, &mut schema_diagnostics)
+            });
             contract
                 .endpoints
                 .entry(route.endpoint.clone())
-                .or_insert_with(|| operations[index].clone());
+                .or_insert_with(|| endpoint.clone());
             true
         });
         schema_diagnostics.sort_by_key(|(source, _)| {
@@ -756,6 +895,22 @@ impl<'a> Project<'a> {
             routes,
             contract,
             schema_diagnostics,
+        }
+    }
+
+    /// Lee el destino y prefijo de un registro de plugin.
+    fn registration(&self, file: &'a str, call: &'a CallExpression<'a>) -> FastifyCall<'a> {
+        let child = argument(call, 0).and_then(|plugin| self.plugin(Site::new(file, plugin)));
+        let prefix = if call.arguments.len() < 2 {
+            Some("")
+        } else {
+            argument(call, 1).and_then(|options| self.registration_prefix(Site::new(file, options)))
+        };
+        match child {
+            Some((child_file, offset)) => {
+                FastifyCall::Mount(plugin_target(child_file, offset), prefix)
+            }
+            None => FastifyCall::UnresolvedMount,
         }
     }
 
@@ -1350,7 +1505,7 @@ impl<'a> SchemaEvaluator<'_, 'a> {
         Ok(shape)
     }
 
-    /// Applies Zod modifiers to the schema produced by the preceding expression.
+    /// Aplica los modificadores de Zod que afectan al esquema inferido.
     fn zod_method(
         &mut self,
         site: Site<'a>,
@@ -1370,6 +1525,7 @@ impl<'a> SchemaEvaluator<'_, 'a> {
                 shape.source = source;
             }
             "optional" => shape.set_required(false, source),
+            "nonoptional" => shape.set_required(true, source),
             "nullable" => shape.nullable(source),
             "nullish" => {
                 shape.nullable(source.clone());
@@ -1412,6 +1568,13 @@ impl<'a> SchemaEvaluator<'_, 'a> {
                     }
                 }
             }
+            // Las validaciones y los metadatos conservan el tipo y la estructura.
+            "min" | "max" | "length" | "email" | "uuid" | "url" | "regex" | "trim"
+            | "toLowerCase" | "toUpperCase" | "nonempty" | "positive" | "negative"
+            | "nonnegative" | "nonpositive" | "finite" | "safe" | "multipleOf" | "step" | "gt"
+            | "gte" | "lt" | "lte" | "includes" | "startsWith" | "endsWith" | "describe"
+            | "meta" | "strict" | "passthrough" | "strip" | "readonly" | "brand" | "refine"
+            | "superRefine" => {}
             _ => return Err(site),
         }
         Ok(shape)
@@ -1857,6 +2020,123 @@ module.exports = { routes: fastifyPlugin(function (app) {
         );
     }
 
+    /// Comprueba que los plugins tipados se montan una sola vez con el prefijo declarado.
+    #[test]
+    fn mounts_typed_plugins_without_standalone_duplicates() {
+        let app = r#"import users, { audit } from './plugins';
+const app: FastifyInstance = fastify();
+app.register(users, { prefix: '/users' });
+app.register(audit, { prefix: '/audit' });"#;
+        let plugins = r#"import type { FastifyInstance as Instance, FastifyPluginAsync } from 'fastify';
+export default async function users(app: Instance<RawServer>) {
+    app.get('/list', handler);
+}
+export const audit: FastifyPluginAsync = async app => app.get('/events', handler);"#;
+        let extracted = snapshot(
+            &[("app.ts", app), ("plugins.ts", plugins)],
+            &[],
+            Some("/api"),
+        );
+        assert!(extracted.routes.unresolved_mounts.is_empty());
+        let mut paths: Vec<_> = extracted
+            .routes
+            .routes
+            .iter()
+            .map(|route| route.endpoint.normalized_path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["/api/audit/events", "/api/users/list"]);
+        assert_eq!(extracted.contract.endpoints.len(), 2);
+    }
+
+    /// Comprueba que las llamadas directas heredan el prefijo de la instancia que reciben.
+    #[test]
+    fn binds_direct_helpers_to_the_callers_instance() {
+        let app = r#"import { registerUserRoutes, registerStatus } from './helpers';
+const app = fastify();
+app.register(scoped => {
+    registerUserRoutes(scoped);
+    registerStatus(handler, scoped.withTypeProvider<Provider>());
+}, { prefix: '/v1' });"#;
+        let helpers = r#"export function registerUserRoutes(fastify: FastifyInstance) {
+    const app: FastifyInstance = fastify;
+    app.get('/users', handler);
+}
+export const registerStatus = (handler, app: FastifyInstance) => app.get('/status', handler);"#;
+        let extracted = snapshot(&[("app.ts", app), ("helpers.ts", helpers)], &[], None);
+        assert!(extracted.routes.unresolved_mounts.is_empty());
+        let paths: Vec<_> = extracted
+            .routes
+            .routes
+            .iter()
+            .map(|route| route.endpoint.normalized_path.as_str())
+            .collect();
+        assert_eq!(paths, ["/v1/users", "/v1/status"]);
+    }
+
+    /// Verifica el comportamiento del grafo para plugins sin montar y para instancias externas.
+    #[test]
+    fn reports_unmounted_typed_receivers_with_an_app_or_an_explicit_file_list() {
+        let plugins = r#"export default async function users(app: FastifyInstance) {
+    app.get('/users', handler);
+}
+export const audit: FastifyPluginAsync = async app => app.get('/audit', handler);
+export const health: FastifyPluginCallback = (app, _, done) => { app.get('/health', handler); done(); };
+export const search: FastifyPluginAsyncTypebox = async app => app.get('/search', handler);
+export const tag: FastifyPluginCallbackTypebox = (app, _, done) => { app.get('/tag', handler); done(); };
+declare const other: FastifyInstance;
+other.get('/other', handler);"#;
+        let standalone = snapshot(&[("plugins.ts", plugins)], &[], Some("/api"));
+        assert!(standalone.routes.unresolved_mounts.is_empty());
+        assert_eq!(standalone.routes.routes.len(), 6);
+        operation(&standalone, HttpMethod::Get, "/api/users");
+
+        for extracted in [
+            snapshot(&[("plugins.ts", plugins)], &["plugins.ts"], None),
+            snapshot(
+                &[
+                    ("app.ts", "const app = fastify();"),
+                    ("plugins.ts", plugins),
+                ],
+                &[],
+                None,
+            ),
+        ] {
+            assert!(extracted.routes.routes.is_empty());
+            assert_eq!(
+                extracted.routes.unresolved_mounts["plugins.ts"],
+                BTreeSet::from([2, 4, 5, 6, 7, 9])
+            );
+        }
+    }
+
+    /// Conserva el montaje estático cuando el mismo plugin también tiene un prefijo dinámico.
+    #[test]
+    fn keeps_only_resolved_mounts_of_a_typed_plugin() {
+        let source = r#"export const users: FastifyPluginAsync = async app => {
+    app.register(routes, { prefix: process.env.PREFIX });
+};
+const routes: FastifyPluginAsync = async app => app.get('/users', handler);"#;
+        let dynamic = snapshot(&[("plugins.ts", source)], &[], None);
+        assert!(dynamic.routes.routes.is_empty());
+        assert_eq!(
+            dynamic.routes.unresolved_mounts["plugins.ts"],
+            BTreeSet::from([2])
+        );
+
+        let source = source.replace(
+            "    app.register(routes, { prefix: process.env.PREFIX });",
+            "    app.register(routes, { prefix: process.env.PREFIX });\n    app.register(routes, { prefix: '/v1' });",
+        );
+        let mixed = snapshot(&[("plugins.ts", &source)], &[], None);
+        assert_eq!(mixed.routes.routes.len(), 1);
+        assert_eq!(mixed.routes.routes[0].endpoint.normalized_path, "/v1/users");
+        assert_eq!(
+            mixed.routes.unresolved_mounts["plugins.ts"],
+            BTreeSet::from([2])
+        );
+    }
+
     /// Verifies unresolved mounts keep their declaration lines and never invent a prefix.
     #[test]
     fn diagnoses_dynamic_missing_and_cyclic_mounts() {
@@ -2090,6 +2370,30 @@ app.post('/zod', { schema: { body: common, query: reduced, response: { 200: comm
         let changes = diff_contracts(&extracted.contract, &head.contract);
         assert!(changes.iter().any(|change| matches!(change, ContractChange::RequestFieldTypeChanged { field_path, .. } if field_path == "id")));
         assert!(changes.iter().any(|change| matches!(change, ContractChange::ResponseFieldMadeOptional { field_path, .. } if field_path == "maybe")));
+    }
+
+    /// Comprueba que las validaciones conservan los tipos y las transformaciones quedan incompletas.
+    #[test]
+    fn preserves_zod_types_through_validation_and_metadata_chains() {
+        let app = r#"import { z } from 'zod';
+const app = fastify();
+app.post('/users', { schema: { body: z.object({
+    email: z.string().email().trim().min(3).describe("User email"),
+    age: z.number().int().min(0).max(150),
+}).strict().refine(isValid) } }, handler);"#;
+        let extracted = snapshot(&[("app.ts", app)], &[], None);
+        let endpoint = operation(&extracted, HttpMethod::Post, "/users");
+        assert!(!endpoint.is_incomplete());
+        assert!(extracted.schema_diagnostics.is_empty());
+        assert_eq!(endpoint.request_fields["email"].field_type, "string");
+        assert_eq!(endpoint.request_fields["age"].field_type, "integer");
+
+        for modifier in [".transform(Number)", ".pipe(z.number())"] {
+            let app = app.replace(".describe(\"User email\")", modifier);
+            let extracted = snapshot(&[("app.ts", &app)], &[], None);
+            assert!(operation(&extracted, HttpMethod::Post, "/users").is_incomplete());
+            assert_eq!(extracted.schema_diagnostics.len(), 1);
+        }
     }
 
     /// Checks required arrays, tuple-free items, and JSON Schema branch composition.

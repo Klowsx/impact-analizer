@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laine_cli::engine::{AnalyzeRequest, run_analysis_with_options};
@@ -51,14 +52,17 @@ struct Fixture {
 }
 
 impl Fixture {
-    // Creates isolated repositories and writes the producer's workspace configuration.
+    // Crea repositorios aislados y escribe la configuración del productor.
     fn new(options: &str, route_options: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let root =
-            std::env::temp_dir().join(format!("laine-fastify-{}-{stamp}", std::process::id()));
+            std::env::temp_dir().join(format!("laine-fastify-{}-{stamp}-{id}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let fixture = Self { root };
         for repo in ["api", "web"] {
@@ -123,8 +127,13 @@ path = "web"
         .unwrap()
     }
 
-    // Runs the CLI without prompts or access to the user's Laine registry.
+    // Ejecuta Laine con un registro aislado y comprueba que termine correctamente.
     fn cli(&self, args: &[&str]) -> String {
+        self.cli_with_status(args, 0)
+    }
+
+    // Ejecuta Laine y compara su código de salida con el esperado.
+    fn cli_with_status(&self, args: &[&str], expected_status: i32) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_laine"))
             .current_dir(&self.root)
             .env("LAINE_HOME", self.root.join("state"))
@@ -132,8 +141,9 @@ path = "web"
             .args(args)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
+        assert_eq!(
+            output.status.code(),
+            Some(expected_status),
             "{args:?}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -444,6 +454,146 @@ paths:
     );
 }
 
+// Comprueba que OpenAPI mantiene la cobertura aunque Fastify use un esquema dinámico.
+#[test]
+fn ignores_dynamic_fastify_schemas_when_openapi_is_authoritative() {
+    let fixture = Fixture::new(r#"openapi = "openapi.yaml""#, "");
+    let app = r#"const app = fastify();
+app.addSchema(loadRuntimeSchema());
+app.get('/users', { schema: { response: { 200: { $ref: 'users#' } } } }, handler);
+"#;
+    let openapi = r#"openapi: 3.0.3
+paths:
+  /users:
+    get:
+      responses:
+        '200':
+          description: Users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  age: { type: integer }
+"#;
+    fixture.write("api/app.ts", app);
+    fixture.write("api/openapi.yaml", openapi);
+    fixture.commit("api");
+    fixture.write(
+        "api/openapi.yaml",
+        &openapi.replace("                  name: { type: string }\n", ""),
+    );
+    let report: AnalysisReport = serde_json::from_str(&fixture.cli_with_status(
+        &["analyze", "--repo", "api", "--format", "json", "--no-cache"],
+        2,
+    ))
+    .unwrap();
+    assert!(report.coverage.unwrap().complete);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    assert!(report.discrepancies.is_empty());
+    assert!(matches!(&report.findings[..], [finding]
+        if finding.producer_evidence.file == "openapi.yaml"
+            && matches!(&finding.change, ContractChange::ResponseFieldRemoved { field_path, .. }
+                if field_path == "name")));
+
+    let validate = || {
+        serde_json::from_str::<Value>(&fixture.cli(&[
+            "workspace",
+            "validate",
+            "--config",
+            "laine.toml",
+            "--format",
+            "json",
+        ]))
+        .unwrap()
+    };
+    let validation = validate();
+    assert!(
+        validation["workspaces"][0]["issues"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{validation}"
+    );
+
+    // Un problema en la declaración de la ruta sigue afectando la cobertura.
+    fixture.write(
+        "api/app.ts",
+        &app.replace("'/users'", "process.env.USERS_PATH"),
+    );
+    let report = fixture.analyze();
+    assert!(!report.coverage.unwrap().complete);
+    assert!(matches!(&report.diagnostics[..], [diagnostic]
+        if diagnostic.code == ExtractionFailure::RouteDeclarationUnresolved
+            && diagnostic.line == Some(3)));
+    fixture.commit("api");
+    let validation = validate();
+    assert!(
+        validation["workspaces"][0]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "incomplete_route_extraction"),
+        "{validation}"
+    );
+}
+
+// Comprueba el contrato de una ruta auxiliar montada con prefijo y su diagnóstico sin montaje.
+#[test]
+fn analyzes_typed_helper_contracts_and_reports_lost_mounts() {
+    let fixture = Fixture::new("", r#"files = ["users.ts"]"#);
+    let app = r#"import { users } from './users';
+const app = fastify();
+app.register(users, { prefix: '/v1' });"#;
+    let users = r#"import { z } from 'zod';
+export const users: FastifyPluginAsync = async app => registerUsers(app);
+function registerUsers(app: FastifyInstance) {
+    app.get('/users', { schema: { response: { 200: z.object({
+        email: z.string().email().trim().min(3).describe('User email'),
+        age: z.number().int().min(0).max(150),
+    }) } } }, handler);
+}"#;
+    fixture.write("api/app.ts", app);
+    fixture.write("api/users.ts", users);
+    fixture.commit("api");
+    fixture.write(
+        "api/users.ts",
+        &users.replace("z.number().int().min(0).max(150)", "z.string()"),
+    );
+
+    let report = fixture.analyze();
+    assert!(
+        report.coverage.unwrap().complete,
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(matches!(&report.findings[..], [finding]
+        if matches!(&finding.change, ContractChange::ResponseFieldTypeChanged {
+            endpoint, field_path, previous_type, new_type, ..
+        } if endpoint.normalized_path == "/v1/users" && field_path == "age"
+            && previous_type == "integer" && new_type == "string")));
+
+    fixture.write("api/app.ts", "const app = fastify();");
+    let report = fixture.analyze();
+    assert!(!report.coverage.unwrap().complete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(matches!(&report.diagnostics[..], [diagnostic]
+        if diagnostic.file == "users.ts" && diagnostic.line == Some(4)
+            && diagnostic.code == ExtractionFailure::RouteDeclarationUnresolved));
+}
+
+// Verifica que dos fixtures simultáneos tengan repositorios temporales distintos.
+#[test]
+fn creates_distinct_fixtures_in_parallel() {
+    let fixtures = std::thread::scope(|scope| {
+        let first = scope.spawn(|| Fixture::new("", ""));
+        let second = scope.spawn(|| Fixture::new("", ""));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_ne!(fixtures.0.root, fixtures.1.root);
+}
+
 // Keep known route removals when a schema is dynamic and suppress uncertain mount removals.
 #[test]
 fn reports_incomplete_schemas_and_mounts_without_false_removals() {
@@ -491,20 +641,20 @@ fn reports_incomplete_schemas_and_mounts_without_false_removals() {
     );
 }
 
-// Discover Fastify from either manifest section and validate explicit CLI registration.
+// Detecta Fastify desde ambas secciones y valida el registro explícito por CLI.
 #[test]
 fn discovers_and_validates_fastify_workspaces() {
     let fixture = Fixture::new("", "");
     fixture.write("api/app.ts", "import fastify from 'fastify';\nconst app = fastify();\napp.get('/health', async () => ({}));\n");
     fixture.commit("api");
-    for (section, config) in [
-        ("dependencies", "deps.toml"),
-        ("devDependencies", "dev.toml"),
+    for (manifest, config) in [
+        (
+            r#"{"dependencies":{"fastify":"^5"},"devDependencies":{"express":"^5"}}"#,
+            "deps.toml",
+        ),
+        (r#"{"devDependencies":{"fastify":"^5"}}"#, "dev.toml"),
     ] {
-        fixture.write(
-            "api/package.json",
-            &format!(r#"{{"{section}":{{"fastify":"^5"}}}}"#),
-        );
+        fixture.write("api/package.json", manifest);
         fixture.cli(&["init", "--scan", "--all", "--path", config]);
         let generated = WorkspaceConfig::load_from_path(&fixture.root.join(config)).unwrap();
         let api = generated.find_service("api").unwrap();

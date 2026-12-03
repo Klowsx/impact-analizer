@@ -1662,7 +1662,7 @@ fn extract_producer_routes(
     extract_route_snapshot(git, service, rev, route_cfg, false)
 }
 
-// Load one snapshot for the framework and keep failures associated with their source files.
+// Extrae las rutas de la revisión y asocia los fallos con sus archivos de origen.
 fn extract_route_snapshot(
     git: &GitRepo,
     service: &ServiceConfig,
@@ -1807,12 +1807,15 @@ fn extract_route_snapshot(
     }
 
     let routes_complete = extraction.coverage.failed == 0;
-    for (source, code) in schema_diagnostics {
-        extraction.record_incomplete(&source.file, code);
-        if let Some(span) = source.span {
-            let lines = extraction.failure_lines.entry(source.file).or_default();
-            if !lines.contains(&span.line) {
-                lines.push(span.line);
+    // Los esquemas de código solo afectan la cobertura cuando definen el contrato.
+    if service.openapi.is_none() {
+        for (source, code) in schema_diagnostics {
+            extraction.record_incomplete(&source.file, code);
+            if let Some(span) = source.span {
+                let lines = extraction.failure_lines.entry(source.file).or_default();
+                if !lines.contains(&span.line) {
+                    lines.push(span.line);
+                }
             }
         }
     }

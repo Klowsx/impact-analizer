@@ -32,7 +32,7 @@ pub struct RouteMountGraph {
 
 struct Mount {
     parent: RouteTarget,
-    prefix: String,
+    prefix: Option<String>,
     file: String,
     line: usize,
 }
@@ -45,7 +45,7 @@ pub struct RouteOperation {
     pub snippet: String,
 }
 
-type PrefixChains<'a> = Vec<Vec<&'a str>>;
+type PrefixChains<'a> = Vec<Option<Vec<&'a str>>>;
 
 impl RouteMountGraph {
     /// Registers an application as a root and recognizes it as a mount target.
@@ -66,7 +66,7 @@ impl RouteMountGraph {
         self.operations.push((target, operation));
     }
 
-    /// Retains every incoming mount so a router can be reached at multiple paths.
+    /// Registra un montaje con prefijo conocido para expandir las rutas del router.
     pub fn add_mount(
         &mut self,
         parent: RouteTarget,
@@ -77,7 +77,24 @@ impl RouteMountGraph {
     ) {
         self.parents.entry(child).or_default().push(Mount {
             parent,
-            prefix,
+            prefix: Some(prefix),
+            file: file.to_owned(),
+            line,
+        });
+    }
+
+    /// Registra el montaje dinámico sin publicar rutas con un prefijo supuesto.
+    pub fn add_unresolved_mount(
+        &mut self,
+        parent: RouteTarget,
+        child: RouteTarget,
+        file: &str,
+        line: usize,
+    ) {
+        self.mark_unresolved(file, line);
+        self.parents.entry(child).or_default().push(Mount {
+            parent,
+            prefix: None,
             file: file.to_owned(),
             line,
         });
@@ -91,7 +108,7 @@ impl RouteMountGraph {
             .insert(line);
     }
 
-    /// Expands operations at reachable prefixes and reports unresolved or out-of-scope mounts.
+    /// Expande las rutas con prefijos conocidos y registra los montajes incompletos.
     pub fn resolve(
         mut self,
         service: &str,
@@ -133,7 +150,7 @@ impl RouteMountGraph {
                     .or_default()
                     .insert(operation.line);
             }
-            for chain in chains {
+            for chain in chains.into_iter().flatten() {
                 let prefixes: Vec<_> = prefix.into_iter().chain(chain).collect();
                 routes.push(ExtractedRoute {
                     endpoint: EndpointId {
@@ -169,7 +186,7 @@ impl RouteMountGraph {
         }
     }
 
-    /// Follows parent edges, applying a router's constructor prefix after each mount.
+    /// Recorre los montajes hasta la raíz y conserva las cadenas de prefijo desconocido.
     fn prefixes<'a>(
         &'a self,
         target: &'a RouteTarget,
@@ -186,6 +203,10 @@ impl RouteMountGraph {
         let mut chains = Vec::new();
         if let Some(mounts) = self.parents.get(target) {
             for mount in mounts {
+                let Some(prefix) = mount.prefix.as_deref() else {
+                    chains.push(None);
+                    continue;
+                };
                 if active.contains(&mount.parent) {
                     unresolved_mounts
                         .entry(mount.file.clone())
@@ -193,24 +214,29 @@ impl RouteMountGraph {
                         .insert(mount.line);
                     continue;
                 }
-                for mut chain in self.prefixes(
+                for chain in self.prefixes(
                     &mount.parent,
                     allow_standalone,
                     memo,
                     active,
                     unresolved_mounts,
                 ) {
-                    chain.push(mount.prefix.as_str());
-                    chains.push(chain);
+                    chains.push(chain.map(|mut chain| {
+                        chain.push(prefix);
+                        chain
+                    }));
                 }
             }
         } else if router.is_none() || allow_standalone {
             // Allow standalone extraction when the caller did not configure an explicit file list.
-            chains.push(Vec::new());
+            chains.push(Some(Vec::new()));
         }
         if let Some(prefix) = router {
             match prefix {
-                Some(prefix) => chains.iter_mut().for_each(|chain| chain.push(prefix)),
+                Some(prefix) => chains
+                    .iter_mut()
+                    .flatten()
+                    .for_each(|chain| chain.push(prefix)),
                 None => chains.clear(),
             }
         }

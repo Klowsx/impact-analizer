@@ -36,6 +36,33 @@ pub struct FieldSchema {
     required_source: Option<ContractSource>,
 }
 
+impl FieldSchema {
+    /// Builds a field with declaration, type and requiredness evidence from a producer.
+    pub fn new(field_type: String, required: bool, conditional: bool) -> Self {
+        Self {
+            field_type,
+            required,
+            conditional,
+            source: None,
+            type_source: None,
+            required_source: None,
+        }
+    }
+
+    /// Attaches evidence for the field and its independently declared constraints.
+    pub fn with_sources(
+        mut self,
+        source: ContractSource,
+        type_source: Option<ContractSource>,
+        required_source: Option<ContractSource>,
+    ) -> Self {
+        self.source = Some(source);
+        self.type_source = type_source;
+        self.required_source = required_source;
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParameterSchema {
     pub param_type: String,
@@ -44,6 +71,25 @@ pub struct ParameterSchema {
     type_source: Option<ContractSource>,
     #[serde(skip)]
     source: Option<ContractSource>,
+}
+
+impl ParameterSchema {
+    /// Builds a parameter with declaration and type evidence from a producer.
+    pub fn new(param_type: String, required: bool) -> Self {
+        Self {
+            param_type,
+            required,
+            type_source: None,
+            source: None,
+        }
+    }
+
+    /// Attaches the parameter declaration and the source of its type constraint.
+    pub fn with_sources(mut self, source: ContractSource, type_source: ContractSource) -> Self {
+        self.source = Some(source);
+        self.type_source = Some(type_source);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -67,9 +113,25 @@ pub struct EndpointContract {
 }
 
 impl EndpointContract {
-    /// Locate the operation in the OpenAPI document that declares it.
+    /// Locates the operation in the file that declares it.
     pub fn source(&self) -> Option<&ContractSource> {
         self.source.as_ref()
+    }
+
+    /// Attaches the declaration evidence to an extracted operation.
+    pub fn with_source(mut self, source: ContractSource) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Indicates whether the operation's schemas were resolved completely.
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete
+    }
+
+    /// Suppresses schema diffs when extraction failed for part of the operation.
+    pub fn mark_incomplete(&mut self) {
+        self.incomplete = true;
     }
 }
 
@@ -115,6 +177,12 @@ impl OpenApiSnapshot {
 }
 
 impl ApiContract {
+    /// Suppresses endpoint removals at a path with unresolved route declarations.
+    pub fn mark_path_incomplete(&mut self, normalized_path: &str) {
+        self.incomplete_paths
+            .insert(canonical_route_key(normalized_path));
+    }
+
     // Encuentra la declaración concreta usada para un cambio dentro de este snapshot.
     pub fn source_for_change(&self, change: &ContractChange) -> Option<&ContractSource> {
         let endpoint = find_matching_endpoint(self, change.endpoint())?;
@@ -341,9 +409,7 @@ pub fn extract_contract_with_references(
         let mut context = documents.context();
         let mut visited = VisitedReferences::new();
         let Some(path_item) = context.follow(path_item, &mut visited) else {
-            contract
-                .incomplete_paths
-                .insert(canonical_route_key(&normalized_path));
+            contract.mark_path_incomplete(&normalized_path);
             diagnostics.extend(context.diagnostics);
             continue;
         };
@@ -820,15 +886,22 @@ fn merge_variants(
     }
 }
 
-// Une tipos de ramas sin afirmar un conjunto exacto cuando una rama es desconocida.
+// Combines variant types using the producer-independent normalization.
 fn union_types(a: &str, b: &str) -> String {
-    if a == "unknown" || b == "unknown" {
+    canonical_type_union([a, b].into_iter())
+}
+
+/// Sorts, deduplicates and combines type labels, including existing union labels.
+pub fn normalize_union_type_labels(types: &[String]) -> String {
+    canonical_type_union(types.iter().map(String::as_str))
+}
+
+/// Preserves unknown unions and treats integers as a subset of numbers.
+fn canonical_type_union<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let mut types: BTreeSet<_> = labels.flat_map(|label| label.split(" | ")).collect();
+    if types.is_empty() || types.contains("unknown") {
         return "unknown".to_owned();
     }
-    let mut types = a
-        .split(" | ")
-        .chain(b.split(" | "))
-        .collect::<BTreeSet<_>>();
     if types.contains("number") {
         types.remove("integer");
     }

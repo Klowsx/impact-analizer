@@ -1152,6 +1152,7 @@ fn detect_openapi_file(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
+// Detects the framework and route configuration from project files.
 fn detect_backend_framework(
     repo_root: &Path,
 ) -> (Option<RouteFramework>, Vec<PathBuf>, Option<String>) {
@@ -1176,20 +1177,20 @@ fn detect_backend_framework(
         return (Some(RouteFramework::Laravel), Vec::new(), None);
     }
 
-    // 2. Express (Node/TS)
+    // 2. Express and Fastify (Node/TS)
     if let Ok(raw_pkg) = fs::read_to_string(repo_root.join("package.json"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw_pkg)
     {
-        let has_express = json
-            .get("dependencies")
-            .and_then(|d| d.get("express"))
-            .is_some()
-            || json
-                .get("devDependencies")
-                .and_then(|d| d.get("express"))
-                .is_some();
-        if has_express {
-            return (Some(RouteFramework::Express), Vec::new(), None);
+        // Look for frameworks in production dependencies first.
+        for group in ["dependencies", "devDependencies"] {
+            for (package, framework) in [
+                ("express", RouteFramework::Express),
+                ("fastify", RouteFramework::Fastify),
+            ] {
+                if json.get(group).and_then(|deps| deps.get(package)).is_some() {
+                    return (Some(framework), Vec::new(), None);
+                }
+            }
         }
     }
 
@@ -1215,6 +1216,7 @@ fn detect_backend_framework(
     (None, Vec::new(), None)
 }
 
+// Labels the discovered producer or consumer for the workspace scan.
 fn describe_detected_kind(
     repo_root: &Path,
     framework: Option<RouteFramework>,
@@ -1228,6 +1230,7 @@ fn describe_detected_kind(
         parts.push(match fw {
             RouteFramework::Laravel => "Laravel API",
             RouteFramework::Express => "Express API",
+            RouteFramework::Fastify => "Fastify API",
             RouteFramework::FastApi => "FastAPI",
             RouteFramework::Flask => "Flask API",
         });
@@ -1645,6 +1648,26 @@ export function reset() {
         assert_eq!(cfg.clients[0].path_prefix.as_deref(), Some("/api"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Checks that a development dependency on Express does not hide a production dependency on Fastify.
+    #[test]
+    fn detects_production_backend_before_development_backend() {
+        let tmp = std::env::temp_dir().join(format!(
+            "laine-ws-framework-priority-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest = tmp.join("package.json");
+        fs::write(
+            &manifest,
+            r#"{"dependencies":{"fastify":"^5"},"devDependencies":{"express":"^5"}}"#,
+        )
+        .unwrap();
+        let detected = detect_backend_framework(&tmp);
+        fs::remove_file(manifest).unwrap();
+        fs::remove_dir(tmp).unwrap();
+        assert_eq!(detected, (Some(RouteFramework::Fastify), Vec::new(), None));
     }
 
     // Verify that edits preserve overrides and prune mappings for removed repositories.

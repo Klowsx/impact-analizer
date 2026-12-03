@@ -22,12 +22,14 @@ use laine_core::model::{
     ProducerEvidence, UnresolvedCall, WorkspaceIdentity,
 };
 use laine_core::openapi::{
-    OpenApiExtraction, OpenApiSnapshot, canonical_route_key, diff_contracts,
+    ApiContract, ContractSource, OpenApiExtraction, OpenApiSnapshot, canonical_route_key,
+    diff_contracts,
 };
 use laine_core::policy::{evaluate_policy, filter_ignored_findings};
 use laine_core::request::HttpRequestEvidence;
 use laine_core::routes::{
-    ExtractedRoute, detect_openapi_discrepancies, diff_routes, normalize_route_path,
+    ExtractedRoute, RouteExtraction, detect_openapi_discrepancies, diff_routes,
+    normalize_route_path,
 };
 use laine_core::workspace::{WorkspaceRegistry, normalize_absolute_path, workspace_service_path};
 use laine_py::routes::flask_unresolved_mounts;
@@ -42,8 +44,8 @@ use laine_ts::cross_file::{
 use laine_ts::module_resolver::ResolverConfig;
 use laine_ts::types::ResponseContractReferences;
 use laine_ts::{
-    ExtractContext, ModuleResolver, TypeContractModule, TypeContractRegistry,
-    extract_express_snapshot, extract_file_with_imported_axios,
+    ExtractContext, FastifySnapshot, ModuleResolver, TypeContractModule, TypeContractRegistry,
+    extract_express_snapshot, extract_fastify_snapshot, extract_file_with_imported_axios,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -366,7 +368,7 @@ pub fn run_analysis(req: &AnalyzeRequest) -> Result<AnalysisReport> {
 ///
 /// Supports producers configured with:
 /// - `openapi` specification (OpenAPI 3.0/3.1 YAML or JSON)
-/// - `routes` code extraction (Express, Laravel, FastAPI, or Flask) without requiring OpenAPI
+/// - `routes` code extraction (Express, Fastify, Laravel, FastAPI, or Flask) without requiring OpenAPI
 /// - Both `openapi` and `routes` (also reporting discrepancies between spec and code)
 ///
 /// When `no_cache` is `false`, per-repository consumer AST extractions are served from and
@@ -444,7 +446,8 @@ pub fn run_analysis_with_consumer_revision(
     let mut producer_base = FileCoverage::default();
     let mut producer_head = FileCoverage::default();
     let mut diagnostics = Vec::new();
-    let mut contract_changes: Vec<ContractChange> = Vec::new();
+    let mut route_changes = Vec::new();
+    let mut routes_complete = true;
     let mut discrepancies: Vec<ContractDiscrepancy> = Vec::new();
     let mut route_locations: BTreeMap<(String, HttpMethod, String), (String, usize)> =
         BTreeMap::new();
@@ -452,8 +455,8 @@ pub fn run_analysis_with_consumer_revision(
     let mut head_source_file = String::new();
 
     // 1. Optional OpenAPI producer contract analysis
-    let mut head_openapi_contract = None;
-    let mut base_openapi_contract = None;
+    let mut head_contract = None;
+    let mut base_contract = None;
     let mut head_openapi_complete = true;
     if let Some(openapi_rel) = target_service.openapi.as_deref() {
         let (base_document, head_document) = read_openapi_snapshots(
@@ -481,57 +484,34 @@ pub fn run_analysis_with_consumer_revision(
         );
         files_analyzed += producer_base.analyzed;
         head_openapi_complete = after.diagnostics.is_empty();
-        let base_contract = before.contract;
-        let head_contract = after.contract;
-        contract_changes.extend(diff_contracts(&base_contract, &head_contract));
-
-        for (endpoint_id, endpoint) in &base_contract.endpoints {
-            graph.add_endpoint(
-                &endpoint_id.service,
-                endpoint_id.method,
-                &endpoint_id.normalized_path,
-            );
-            for fields in endpoint.responses.values() {
-                for field_path in fields.keys() {
-                    graph.add_schema_field(
-                        &endpoint_id.service,
-                        endpoint_id.method,
-                        &endpoint_id.normalized_path,
-                        field_path,
-                    );
-                }
-            }
-        }
-
+        register_contract_fields(&mut graph, &before.contract);
         base_source_file = base_document.file;
         head_source_file = head_document.file;
-        base_openapi_contract = Some(base_contract);
-        head_openapi_contract = Some(head_contract);
+        base_contract = Some(before.contract);
+        head_contract = Some(after.contract);
     }
 
-    // 2. Optional code-based producer route extraction (Express / Laravel / FastAPI / Flask)
+    // 2. Extract route evidence and use code-first contracts when OpenAPI is absent.
     if let Some(route_cfg) = target_service.routes.as_ref() {
-        let (base_routes, base_extraction) =
-            extract_producer_routes(&producer_git, target_service, &base_sha, route_cfg)?;
-        let (head_routes, head_extraction) =
-            extract_producer_routes(&producer_git, target_service, &head_sha, route_cfg)?;
-        files_analyzed += base_extraction.coverage.analyzed;
-        producer_base.accumulate(base_extraction.coverage);
-        producer_head.accumulate(head_extraction.coverage);
-        base_extraction.append_diagnostics(
+        let base = extract_producer_routes(&producer_git, target_service, &base_sha, route_cfg)?;
+        let head = extract_producer_routes(&producer_git, target_service, &head_sha, route_cfg)?;
+        files_analyzed += base.extraction.coverage.analyzed;
+        producer_base.accumulate(base.extraction.coverage);
+        producer_head.accumulate(head.extraction.coverage);
+        base.extraction.append_diagnostics(
             &mut diagnostics,
             &target_service.name,
             &base_sha,
             ExtractionStage::ProducerBase,
         );
-        head_extraction.append_diagnostics(
+        head.extraction.append_diagnostics(
             &mut diagnostics,
             &target_service.name,
             &head_sha,
             ExtractionStage::ProducerHead,
         );
 
-        for route in &base_routes {
+        for route in &base.routes {
             graph.add_endpoint(
                 &route.endpoint.service,
                 route.endpoint.method,
@@ -546,45 +526,54 @@ pub fn run_analysis_with_consumer_revision(
                 .or_insert_with(|| (route.file.clone(), route.line));
         }
 
-        // Con rutas incompletas no hay evidencia suficiente para afirmar que se eliminó un montaje.
-        let complete = base_extraction.coverage.failed == 0 && head_extraction.coverage.failed == 0;
-        let route_changes = if complete {
-            diff_routes(&base_routes, &head_routes)
-        } else {
-            Vec::new()
-        };
-        let existing_removed: HashSet<_> = contract_changes
-            .iter()
-            .filter_map(|c| match c {
-                ContractChange::EndpointRemoved { endpoint } => Some((
-                    endpoint.service.clone(),
-                    endpoint.method,
-                    canonical_route_key(&endpoint.normalized_path),
-                )),
-                _ => None,
-            })
-            .collect();
-
-        for change in route_changes {
-            if let ContractChange::EndpointRemoved { ref endpoint } = change {
-                let key = (
-                    endpoint.service.clone(),
-                    endpoint.method,
-                    canonical_route_key(&endpoint.normalized_path),
-                );
-                if !existing_removed.contains(&key) {
-                    contract_changes.push(change);
-                }
-            }
+        routes_complete = base.routes_complete && head.routes_complete;
+        if routes_complete {
+            route_changes = diff_routes(&base.routes, &head.routes);
         }
 
-        if head_extraction.coverage.failed == 0
+        if head.routes_complete
             && head_openapi_complete
-            && let Some(head_openapi) = head_openapi_contract.as_ref()
+            && let Some(head_openapi) = head_contract.as_ref()
         {
-            discrepancies = detect_openapi_discrepancies(head_openapi, &head_routes);
+            discrepancies = detect_openapi_discrepancies(head_openapi, &head.routes);
+        }
+        if target_service.openapi.is_none() {
+            if let Some(contract) = &base.contract {
+                register_contract_fields(&mut graph, contract);
+            }
+            base_contract = base.contract;
+            head_contract = head.contract;
         }
     }
+
+    let mut contract_changes = Vec::new();
+    if let (Some(base), Some(head)) = (&base_contract, &head_contract) {
+        contract_changes = diff_contracts(base, head);
+        // Unresolved mounts make missing code-first endpoints uncertain.
+        if target_service.openapi.is_none() && !routes_complete {
+            contract_changes
+                .retain(|change| !matches!(change, ContractChange::EndpointRemoved { .. }));
+        }
+    }
+    let removed_endpoints: HashSet<_> = contract_changes
+        .iter()
+        .filter_map(|change| match change {
+            ContractChange::EndpointRemoved { endpoint } => Some((
+                endpoint.service.clone(),
+                endpoint.method,
+                canonical_route_key(&endpoint.normalized_path),
+            )),
+            _ => None,
+        })
+        .collect();
+    contract_changes.extend(route_changes.into_iter().filter(|change| {
+        let endpoint = change.endpoint();
+        !removed_endpoints.contains(&(
+            endpoint.service.clone(),
+            endpoint.method,
+            canonical_route_key(&endpoint.normalized_path),
+        ))
+    }));
 
     let ConsumerGraphExtraction {
         coverage: consumers,
@@ -616,8 +605,8 @@ pub fn run_analysis_with_consumer_revision(
             head_rev: &head_sha,
             base_source_file: &base_source_file,
             head_source_file: &head_source_file,
-            base_contract: base_openapi_contract.as_ref(),
-            head_contract: head_openapi_contract.as_ref(),
+            base_contract: base_contract.as_ref(),
+            head_contract: head_contract.as_ref(),
             route_locations,
             changes: contract_changes,
             unresolved_calls,
@@ -648,6 +637,18 @@ pub fn run_analysis_with_consumer_revision(
     Ok(report)
 }
 
+// Registers the base contract's endpoint and response field nodes for impact matching.
+fn register_contract_fields(graph: &mut DependencyGraph, contract: &ApiContract) {
+    for (id, endpoint) in &contract.endpoints {
+        graph.add_endpoint(&id.service, id.method, &id.normalized_path);
+        for fields in endpoint.responses.values() {
+            for field in fields.keys() {
+                graph.add_schema_field(&id.service, id.method, &id.normalized_path, field);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProducerCatalog {
     endpoints: BTreeMap<(HttpMethod, String), (EndpointId, ProducerEvidence)>,
@@ -674,30 +675,36 @@ fn load_producer_catalog(
             ExtractionStage::ProducerHead,
         );
         for (endpoint, contract) in extraction.contract.endpoints {
-            let mut evidence = ProducerEvidence {
-                file: snapshot.file.clone(),
-                ..ProducerEvidence::default()
-            };
-            if let Some(source) = contract.source() {
-                evidence.file.clone_from(&source.file);
-                evidence.json_pointer = Some(source.pointer.clone());
-                evidence.span = source.span.clone();
-                evidence.line = source.span.as_ref().map(|span| span.line);
-            }
+            let evidence = contract.source().map_or_else(
+                || ProducerEvidence {
+                    file: snapshot.file.clone(),
+                    ..ProducerEvidence::default()
+                },
+                producer_evidence_from_source,
+            );
             catalog.register(endpoint, evidence);
         }
     }
 
     if let Some(routes) = &service.routes {
-        let (routes, extraction) = extract_producer_routes(git, service, revision, routes)?;
-        catalog.coverage.accumulate(extraction.coverage);
-        extraction.append_diagnostics(
+        let snapshot = extract_producer_routes(git, service, revision, routes)?;
+        catalog.coverage.accumulate(snapshot.extraction.coverage);
+        snapshot.extraction.append_diagnostics(
             &mut catalog.diagnostics,
             &service.name,
             revision,
             ExtractionStage::ProducerHead,
         );
-        for route in routes {
+        if service.openapi.is_none()
+            && let Some(contract) = snapshot.contract
+        {
+            for (endpoint, definition) in contract.endpoints {
+                if let Some(source) = definition.source() {
+                    catalog.register(endpoint, producer_evidence_from_source(source));
+                }
+            }
+        }
+        for route in snapshot.routes {
             catalog.register(
                 route.endpoint,
                 ProducerEvidence {
@@ -709,6 +716,17 @@ fn load_producer_catalog(
         }
     }
     Ok(catalog)
+}
+
+// Preserves source spans for route declarations and pointers for OpenAPI operations.
+fn producer_evidence_from_source(source: &ContractSource) -> ProducerEvidence {
+    ProducerEvidence {
+        file: source.file.clone(),
+        line: source.span.as_ref().map(|span| span.line),
+        span: source.span.clone(),
+        json_pointer: (!source.pointer.is_empty()).then(|| source.pointer.clone()),
+        ..ProducerEvidence::default()
+    }
 }
 
 impl ProducerCatalog {
@@ -1605,8 +1623,9 @@ pub fn catalog_workspace_routes(
     route_cfg: &RouteSourceConfig,
 ) -> Vec<String> {
     extract_producer_routes(git, service, revision, route_cfg)
-        .map(|(routes, _)| {
-            routes
+        .map(|snapshot| {
+            snapshot
+                .routes
                 .into_iter()
                 .map(|route| route.endpoint.normalized_path)
                 .collect()
@@ -1622,7 +1641,15 @@ pub fn check_workspace_routes(
     route_cfg: &RouteSourceConfig,
 ) -> Result<Vec<(String, ExtractionFailure)>> {
     extract_route_snapshot(git, service, revision, route_cfg, true)
-        .map(|(_, extraction)| extraction.failures.into_iter().collect())
+        .map(|snapshot| snapshot.extraction.failures.into_iter().collect())
+}
+
+struct RouteSnapshot {
+    routes: Vec<ExtractedRoute>,
+    extraction: FileExtraction,
+    contract: Option<ApiContract>,
+    // Schema failures affect coverage without making the route catalog incomplete.
+    routes_complete: bool,
 }
 
 // Extract routes while preserving the analysis report's established coverage.
@@ -1631,18 +1658,18 @@ fn extract_producer_routes(
     service: &ServiceConfig,
     rev: &str,
     route_cfg: &RouteSourceConfig,
-) -> Result<(Vec<ExtractedRoute>, FileExtraction)> {
+) -> Result<RouteSnapshot> {
     extract_route_snapshot(git, service, rev, route_cfg, false)
 }
 
-// Load one snapshot for the framework and keep failures associated with their source files.
+// Extracts routes from the revision and maps failures to their source files.
 fn extract_route_snapshot(
     git: &GitRepo,
     service: &ServiceConfig,
     rev: &str,
     route_cfg: &RouteSourceConfig,
     check_flask_mounts: bool,
-) -> Result<(Vec<ExtractedRoute>, FileExtraction)> {
+) -> Result<RouteSnapshot> {
     let all_files = git.list_files(rev)?;
     let service_name = &service.name;
     let selected: BTreeSet<_> = route_cfg
@@ -1667,6 +1694,9 @@ fn extract_route_snapshot(
                     is_analyzable_ts_or_js(file)
                         && (selected.is_empty() || !file.to_ascii_lowercase().ends_with(".vue"))
                 }
+                RouteFramework::Fastify => {
+                    is_analyzable_ts_or_js(file) && !file.to_ascii_lowercase().ends_with(".vue")
+                }
                 RouteFramework::FastApi => is_analyzable_python(file),
                 RouteFramework::Flask => selected.is_empty() && is_analyzable_python(file),
             }
@@ -1677,8 +1707,10 @@ fn extract_route_snapshot(
     let batch_contents = git.read_files_batch(rev, &candidate_files)?;
     let mut extraction = FileExtraction::from_reads(&candidate_files, &batch_contents);
     let prefix = route_cfg.prefix.as_deref();
+    let mut contract = None;
+    let mut schema_diagnostics = Vec::new();
     let snapshot = match route_cfg.framework {
-        RouteFramework::Express => {
+        RouteFramework::Express | RouteFramework::Fastify => {
             let subdir = service.normalized_subdir();
             let config_files = all_files
                 .iter()
@@ -1698,13 +1730,31 @@ fn extract_route_snapshot(
                 &configs,
                 subdir.as_deref(),
             );
-            let (snapshot, errors) = extract_express_snapshot(
-                service_name,
-                &batch_contents,
-                &resolver,
-                prefix,
-                &selected,
-            );
+            let (snapshot, errors) = if route_cfg.framework == RouteFramework::Fastify {
+                let (fastify, errors) = extract_fastify_snapshot(
+                    service_name,
+                    &batch_contents,
+                    &resolver,
+                    prefix,
+                    &selected,
+                );
+                let FastifySnapshot {
+                    routes,
+                    contract: code_contract,
+                    schema_diagnostics: failures,
+                } = fastify;
+                contract = Some(code_contract);
+                schema_diagnostics = failures;
+                (routes, errors)
+            } else {
+                extract_express_snapshot(
+                    service_name,
+                    &batch_contents,
+                    &resolver,
+                    prefix,
+                    &selected,
+                )
+            };
             for file in errors.keys() {
                 extraction.record_parse_failure(file);
             }
@@ -1724,7 +1774,10 @@ fn extract_route_snapshot(
                     extraction.failure_lines.insert(file, unresolved);
                 }
             }
-            return Ok((routes, extraction));
+            RouteExtraction {
+                routes,
+                ..RouteExtraction::default()
+            }
         }
         RouteFramework::Flask if check_flask_mounts => {
             for (file, raw) in batch_contents {
@@ -1733,14 +1786,17 @@ fn extract_route_snapshot(
                         .record_incomplete(&file, ExtractionFailure::RouteDeclarationUnresolved);
                 }
             }
-            return Ok((Vec::new(), extraction));
+            RouteExtraction::default()
         }
         RouteFramework::Flask => {
             let routes = batch_contents
                 .into_iter()
                 .flat_map(|(file, raw)| extract_flask_routes(service_name, &file, &raw, prefix))
                 .collect();
-            return Ok((routes, extraction));
+            RouteExtraction {
+                routes,
+                ..RouteExtraction::default()
+            }
         }
     };
     for (file, lines) in snapshot.unresolved_mounts {
@@ -1750,7 +1806,26 @@ fn extract_route_snapshot(
             .insert(file, lines.into_iter().collect());
     }
 
-    Ok((snapshot.routes, extraction))
+    let routes_complete = extraction.coverage.failed == 0;
+    // Code-first schemas affect coverage only when they define the contract.
+    if service.openapi.is_none() {
+        for (source, code) in schema_diagnostics {
+            extraction.record_incomplete(&source.file, code);
+            if let Some(span) = source.span {
+                let lines = extraction.failure_lines.entry(source.file).or_default();
+                if !lines.contains(&span.line) {
+                    lines.push(span.line);
+                }
+            }
+        }
+    }
+
+    Ok(RouteSnapshot {
+        routes: snapshot.routes,
+        extraction,
+        contract,
+        routes_complete,
+    })
 }
 
 // Preserve read failures and follow Git renames between the compared snapshots.

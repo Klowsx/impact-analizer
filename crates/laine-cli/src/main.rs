@@ -316,6 +316,7 @@ enum RepoAction {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliRouteFramework {
     Express,
+    Fastify,
     Laravel,
     FastApi,
     Flask,
@@ -1094,6 +1095,7 @@ fn handle_repo(action: RepoAction) -> ExitCode {
             let routes = framework.map(|fw| RouteSourceConfig {
                 framework: match fw {
                     CliRouteFramework::Express => RouteFramework::Express,
+                    CliRouteFramework::Fastify => RouteFramework::Fastify,
                     CliRouteFramework::Laravel => RouteFramework::Laravel,
                     CliRouteFramework::FastApi => RouteFramework::FastApi,
                     CliRouteFramework::Flask => RouteFramework::Flask,

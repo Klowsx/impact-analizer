@@ -34,7 +34,9 @@ use laine_core::routes::{
     ExtractedRoute, RouteExtraction, detect_openapi_discrepancies, diff_routes,
     normalize_route_path,
 };
-use laine_core::workspace::{WorkspaceRegistry, normalize_absolute_path, workspace_service_path};
+use laine_core::workspace::{
+    WorkspaceRegistry, normalize_absolute_path, resolve_context_from_cwd, workspace_service_path,
+};
 use laine_py::routes::flask_unresolved_mounts;
 use laine_py::{
     PyExtractContext, PyFileExtraction, extract_fastapi_snapshot, extract_flask_routes,
@@ -68,6 +70,180 @@ pub struct ConsumersRequest {
     pub path: String,
     pub field: Option<String>,
     pub producer_rev: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum SimulatedChange {
+    RemoveEndpoint,
+    RemoveResponseField {
+        field_path: String,
+        status_code: String,
+    },
+    ChangeResponseFieldType {
+        field_path: String,
+        status_code: String,
+        new_type: String,
+    },
+    MakeResponseFieldOptional {
+        field_path: String,
+        status_code: String,
+    },
+    AddRequiredRequestField {
+        field_path: String,
+        field_type: String,
+    },
+    AddRequiredParam {
+        location: String,
+        name: String,
+        param_type: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SimulateRequest {
+    pub config_path: Option<PathBuf>,
+    pub workspace: Option<String>,
+    pub service: Option<String>,
+    pub method: HttpMethod,
+    pub path: String,
+    pub change: SimulatedChange,
+    pub producer_revision: String,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CliSimulatedChangeKind {
+    RemoveEndpoint,
+    RemoveResponseField,
+    ChangeResponseFieldType,
+    MakeResponseFieldOptional,
+    AddRequiredRequestField,
+    AddRequiredParam,
+}
+
+impl CliSimulatedChangeKind {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::RemoveEndpoint,
+        Self::RemoveResponseField,
+        Self::ChangeResponseFieldType,
+        Self::MakeResponseFieldOptional,
+        Self::AddRequiredRequestField,
+        Self::AddRequiredParam,
+    ];
+
+    // Share the per-change argument rules between runtime validation and MCP discovery.
+    pub(crate) fn fields(self) -> (&'static [&'static str], &'static [&'static str]) {
+        match self {
+            Self::RemoveEndpoint => (&[], &[]),
+            Self::RemoveResponseField | Self::MakeResponseFieldOptional => {
+                (&["field"], &["status_code"])
+            }
+            Self::ChangeResponseFieldType => (&["field", "to"], &["status_code"]),
+            Self::AddRequiredRequestField => (&["field", "type"], &[]),
+            Self::AddRequiredParam => (&["location", "name", "type"], &[]),
+        }
+    }
+}
+
+#[derive(Debug, clap::Args, Deserialize)]
+pub struct SimulationChangeArgs {
+    /// Hypothetical change to apply to the selected endpoint
+    #[arg(long, value_enum)]
+    change: CliSimulatedChangeKind,
+    /// Field path, such as fullName or address.city
+    #[arg(long)]
+    field: Option<String>,
+    /// New response field type
+    #[arg(long)]
+    to: Option<String>,
+    /// Required request field or parameter type
+    #[arg(long = "type")]
+    #[serde(rename = "type")]
+    field_type: Option<String>,
+    /// Required parameter location (query or header)
+    #[arg(long)]
+    location: Option<String>,
+    /// Required parameter name
+    #[arg(long)]
+    name: Option<String>,
+    /// Response status code (defaults to 200 for response field changes)
+    #[arg(long)]
+    status_code: Option<String>,
+}
+
+pub(crate) const SIMULATION_FIELDS: [&str; 6] =
+    ["field", "to", "type", "location", "name", "status_code"];
+
+impl SimulationChangeArgs {
+    /// Validate the endpoint path and change-specific options before resolving a workspace.
+    pub fn validate(self, path: &str) -> std::result::Result<SimulatedChange, String> {
+        if path.trim().is_empty() {
+            return Err("--path must not be empty.".into());
+        }
+        let (required, optional) = self.change.fields();
+        let values = [
+            &self.field,
+            &self.to,
+            &self.field_type,
+            &self.location,
+            &self.name,
+            &self.status_code,
+        ];
+        for (key, value) in SIMULATION_FIELDS.into_iter().zip(values) {
+            let flag = key.replace('_', "-");
+            if let Some(value) = value {
+                if !required.contains(&key) && !optional.contains(&key) {
+                    return Err(format!("--{flag} is not allowed for this change."));
+                }
+                if value.trim().is_empty() {
+                    return Err(format!("--{flag} must not be empty."));
+                }
+            } else if required.contains(&key) {
+                return Err(format!("--{flag} is required for this change."));
+            }
+        }
+        if self
+            .location
+            .as_deref()
+            .is_some_and(|location| !matches!(location, "query" | "header"))
+        {
+            return Err("--location must be query or header.".into());
+        }
+
+        let field_path = self.field.unwrap_or_default();
+        let status_code = self.status_code.unwrap_or_else(|| "200".into());
+        Ok(match self.change {
+            CliSimulatedChangeKind::RemoveEndpoint => SimulatedChange::RemoveEndpoint,
+            CliSimulatedChangeKind::RemoveResponseField => SimulatedChange::RemoveResponseField {
+                field_path,
+                status_code,
+            },
+            CliSimulatedChangeKind::ChangeResponseFieldType => {
+                SimulatedChange::ChangeResponseFieldType {
+                    field_path,
+                    status_code,
+                    new_type: self.to.unwrap_or_default(),
+                }
+            }
+            CliSimulatedChangeKind::MakeResponseFieldOptional => {
+                SimulatedChange::MakeResponseFieldOptional {
+                    field_path,
+                    status_code,
+                }
+            }
+            CliSimulatedChangeKind::AddRequiredRequestField => {
+                SimulatedChange::AddRequiredRequestField {
+                    field_path,
+                    field_type: self.field_type.unwrap_or_default(),
+                }
+            }
+            CliSimulatedChangeKind::AddRequiredParam => SimulatedChange::AddRequiredParam {
+                location: self.location.unwrap_or_default(),
+                name: self.name.unwrap_or_default(),
+                param_type: self.field_type.unwrap_or_default(),
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -660,6 +836,8 @@ struct ProducerCatalog {
     endpoints: BTreeMap<(HttpMethod, String), (EndpointId, ProducerEvidence)>,
     coverage: FileCoverage,
     diagnostics: Vec<ExtractionDiagnostic>,
+    contract: Option<(String, ApiContract)>,
+    route_locations: BTreeMap<(String, HttpMethod, String), (String, usize)>,
 }
 
 // Load producer declarations from the requested snapshot and prefer OpenAPI for shared routes.
@@ -680,7 +858,7 @@ fn load_producer_catalog(
             revision,
             ExtractionStage::ProducerHead,
         );
-        for (endpoint, contract) in extraction.contract.endpoints {
+        for (endpoint, contract) in &extraction.contract.endpoints {
             let evidence = contract.source().map_or_else(
                 || ProducerEvidence {
                     file: snapshot.file.clone(),
@@ -688,8 +866,9 @@ fn load_producer_catalog(
                 },
                 producer_evidence_from_source,
             );
-            catalog.register(endpoint, evidence);
+            catalog.register(endpoint.clone(), evidence);
         }
+        catalog.contract = Some((snapshot.file, extraction.contract));
     }
 
     if let Some(routes) = &service.routes {
@@ -704,13 +883,23 @@ fn load_producer_catalog(
         if service.openapi.is_none()
             && let Some(contract) = snapshot.contract
         {
-            for (endpoint, definition) in contract.endpoints {
-                if let Some(source) = definition.source() {
-                    catalog.register(endpoint, producer_evidence_from_source(source));
-                }
+            for (endpoint, definition) in &contract.endpoints {
+                let evidence = definition
+                    .source()
+                    .map_or_else(ProducerEvidence::default, producer_evidence_from_source);
+                catalog.register(endpoint.clone(), evidence);
             }
+            catalog.contract = Some((String::new(), contract));
         }
         for route in snapshot.routes {
+            catalog
+                .route_locations
+                .entry((
+                    route.endpoint.service.clone(),
+                    route.endpoint.method,
+                    canonical_route_key(&route.endpoint.normalized_path),
+                ))
+                .or_insert_with(|| (route.file.clone(), route.line));
             catalog.register(
                 route.endpoint,
                 ProducerEvidence {
@@ -744,6 +933,241 @@ impl ProducerCatalog {
         );
         self.endpoints.entry(key).or_insert((endpoint, evidence));
     }
+
+    // Register every declaration before assigning consumer calls to routes.
+    fn graph(&self) -> DependencyGraph {
+        let mut graph = DependencyGraph::new();
+        for (endpoint, _) in self.endpoints.values() {
+            graph.add_endpoint(
+                &endpoint.service,
+                endpoint.method,
+                &endpoint.normalized_path,
+            );
+        }
+        graph
+    }
+
+    // Prefer the canonical key before considering compatible route patterns.
+    fn matches(
+        &self,
+        method: HttpMethod,
+        normalized_path: &str,
+    ) -> Vec<&(EndpointId, ProducerEvidence)> {
+        let canonical = canonical_route_key(normalized_path);
+        if let Some(exact) = self.endpoints.get(&(method, canonical.clone())) {
+            return vec![exact];
+        }
+        self.endpoints
+            .iter()
+            .filter(|((candidate_method, path), _)| {
+                *candidate_method == method && routes_match(path, &canonical)
+            })
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+}
+
+/// Evaluate one hypothetical change against producer and consumer snapshots.
+pub fn run_simulation(
+    req: &SimulateRequest,
+    no_cache: bool,
+    include_repo_roots: bool,
+    consumer_revision: ConsumerRevision,
+) -> Result<AnalysisReport> {
+    let cwd = std::env::current_dir().map_err(|source| LaineError::Io {
+        path: ".".into(),
+        source,
+    })?;
+    run_simulation_from_cwd(req, &cwd, no_cache, include_repo_roots, consumer_revision)
+}
+
+// Allow MCP calls to discover workspaces relative to a caller-supplied directory.
+pub(crate) fn run_simulation_from_cwd(
+    req: &SimulateRequest,
+    cwd: &Path,
+    no_cache: bool,
+    include_repo_roots: bool,
+    consumer_revision: ConsumerRevision,
+) -> Result<AnalysisReport> {
+    let context = resolve_context_from_cwd(
+        cwd,
+        req.config_path.as_deref(),
+        req.workspace.as_deref(),
+        req.service.as_deref(),
+        &WorkspaceRegistry::default_path()?,
+    )?;
+    let config = WorkspaceConfig::load_from_path(&context.config_path)?;
+    let service = config.find_service(&context.repo_name).ok_or_else(|| {
+        LaineError::ConfigInvalid(format!("service '{}' not found", context.repo_name))
+    })?;
+    let git = service_checkout(config_directory(&context.config_path), service);
+    let revision = git.resolve_revision(&req.producer_revision)?;
+    let catalog = load_producer_catalog(&git, &revision, service)?;
+    let mut graph = catalog.graph();
+    let normalized_path = normalize_route_path(&[], &req.path);
+    let endpoint = match catalog.matches(req.method, &normalized_path).as_slice() {
+        [(endpoint, _)] => endpoint.clone(),
+        [] => {
+            graph.add_endpoint(&service.name, req.method, &normalized_path);
+            EndpointId {
+                service: service.name.clone(),
+                method: req.method,
+                normalized_path,
+            }
+        }
+        _ => {
+            return Err(LaineError::ConfigInvalid(
+                "The path matches multiple producer routes. Select an exact route template.".into(),
+            ));
+        }
+    };
+    let ProducerCatalog {
+        coverage: producer,
+        mut diagnostics,
+        contract,
+        route_locations,
+        ..
+    } = catalog;
+    let (source_file, contract) = match &contract {
+        Some((file, contract)) => (file.as_str(), Some(contract)),
+        None => ("", None),
+    };
+    let change = req.change.to_contract_change(endpoint, contract);
+    let ConsumerGraphExtraction {
+        coverage: consumers,
+        diagnostics: consumer_diagnostics,
+        unresolved_calls,
+        revisions: consumer_revisions,
+    } = populate_consumers_into_graph(
+        &config,
+        &context.config_path,
+        consumer_revision,
+        no_cache,
+        &mut graph,
+    )?;
+    diagnostics.extend(consumer_diagnostics);
+    diagnostics.sort();
+
+    let mut report = analyze_impact(
+        &graph,
+        ImpactInput {
+            target_repo: &service.name,
+            base_rev: &revision,
+            head_rev: &revision,
+            base_source_file: source_file,
+            head_source_file: source_file,
+            base_contract: contract,
+            head_contract: contract,
+            route_locations,
+            changes: vec![change],
+            unresolved_calls,
+            discrepancies: Vec::new(),
+            stats: AnalysisStats {
+                repositories: config.services.len(),
+                files_analyzed: producer.analyzed + consumers.analyzed,
+                graph_nodes: graph.node_count(),
+                graph_edges: graph.edge_count(),
+            },
+        },
+    );
+    filter_ignored_findings(&mut report, &config.policy);
+    report.coverage = Some(AnalysisCoverage {
+        complete: diagnostics.is_empty(),
+        producer_base: producer,
+        producer_head: producer,
+        consumers,
+    });
+    report.diagnostics = diagnostics;
+    let policy = evaluate_policy(&report, &config.policy);
+    report.exit_code = Some(policy.exit_code);
+    report.policy = Some(policy);
+    report.workspace = Some(workspace_identity(
+        &config,
+        &context.config_path,
+        include_repo_roots,
+    ));
+    report.consumer_revisions = consumer_revisions;
+    Ok(report)
+}
+
+impl SimulatedChange {
+    // Resolve prior response types from the chosen producer snapshot when available.
+    fn to_contract_change(
+        &self,
+        endpoint: EndpointId,
+        contract: Option<&ApiContract>,
+    ) -> ContractChange {
+        let previous_type = |status_code: &str, field_path: &str| {
+            contract
+                .and_then(|contract| contract.endpoints.get(&endpoint))
+                .and_then(|definition| definition.responses.get(status_code))
+                .and_then(|fields| fields.get(field_path))
+                .map_or_else(|| "unknown".into(), |field| field.field_type.clone())
+        };
+        let normalize_type = |label: &str| {
+            label
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        match self {
+            Self::RemoveEndpoint => ContractChange::EndpointRemoved { endpoint },
+            Self::RemoveResponseField {
+                field_path,
+                status_code,
+            } => {
+                let previous_type = previous_type(status_code, field_path);
+                ContractChange::ResponseFieldRemoved {
+                    endpoint,
+                    status_code: status_code.clone(),
+                    field_path: field_path.clone(),
+                    previous_type,
+                }
+            }
+            Self::ChangeResponseFieldType {
+                field_path,
+                status_code,
+                new_type,
+            } => {
+                let previous_type = previous_type(status_code, field_path);
+                ContractChange::ResponseFieldTypeChanged {
+                    endpoint,
+                    status_code: status_code.clone(),
+                    field_path: field_path.clone(),
+                    previous_type,
+                    new_type: normalize_type(new_type),
+                }
+            }
+            Self::MakeResponseFieldOptional {
+                field_path,
+                status_code,
+            } => ContractChange::ResponseFieldMadeOptional {
+                endpoint,
+                status_code: status_code.clone(),
+                field_path: field_path.clone(),
+            },
+            Self::AddRequiredRequestField {
+                field_path,
+                field_type,
+            } => ContractChange::RequestFieldAddedRequired {
+                endpoint,
+                field_path: field_path.clone(),
+                field_type: normalize_type(field_type),
+            },
+            Self::AddRequiredParam {
+                location,
+                name,
+                param_type,
+            } => ContractChange::RequiredParameterAdded {
+                endpoint,
+                location: location.clone(),
+                name: name.clone(),
+                param_type: normalize_type(param_type),
+            },
+        }
+    }
 }
 
 /// Query consumer dependencies without comparing producer revisions or evaluating impact policy.
@@ -764,34 +1188,10 @@ pub fn query_endpoint_consumers(
     let config_dir = config_directory(&req.config_path);
     let git = service_checkout(config_dir, service);
     let producer_revision = git.resolve_revision(&req.producer_rev)?;
-    let ProducerCatalog {
-        endpoints,
-        coverage: producer,
-        mut diagnostics,
-    } = load_producer_catalog(&git, &producer_revision, service)?;
-
-    // Register the entire catalog so calls bind to their most specific route.
-    let mut graph = DependencyGraph::new();
-    for (endpoint, _) in endpoints.values() {
-        graph.add_endpoint(
-            &endpoint.service,
-            endpoint.method,
-            &endpoint.normalized_path,
-        );
-    }
+    let catalog = load_producer_catalog(&git, &producer_revision, service)?;
+    let mut graph = catalog.graph();
     let normalized_path = normalize_route_path(&[], &req.path);
-    let canonical_query = canonical_route_key(&normalized_path);
-    let matches = if let Some(exact) = endpoints.get(&(req.method, canonical_query.clone())) {
-        vec![exact]
-    } else {
-        endpoints
-            .iter()
-            .filter(|((method, path), _)| {
-                *method == req.method && routes_match(path, &canonical_query)
-            })
-            .map(|(_, entry)| entry)
-            .collect::<Vec<_>>()
-    };
+    let matches = catalog.matches(req.method, &normalized_path);
     let matched_endpoints = matches
         .iter()
         .map(|(endpoint, _)| endpoint.clone())
@@ -804,6 +1204,11 @@ pub fn query_endpoint_consumers(
             description: format!("{} {}", endpoint.method.as_str(), endpoint.normalized_path),
             ..evidence.clone()
         });
+    let ProducerCatalog {
+        coverage: producer,
+        mut diagnostics,
+        ..
+    } = catalog;
     let in_catalog = !matched_endpoints.is_empty();
     let fallback = EndpointId {
         service: req.service.clone(),

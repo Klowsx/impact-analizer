@@ -14,8 +14,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::engine::{
-    AnalyzeRequest, ConsumerRevision, ConsumersRequest, query_endpoint_consumers,
-    run_analysis_with_consumer_revision,
+    AnalyzeRequest, CliSimulatedChangeKind, ConsumerRevision, ConsumersRequest, SIMULATION_FIELDS,
+    SimulateRequest, SimulationChangeArgs, query_endpoint_consumers,
+    run_analysis_with_consumer_revision, run_simulation_from_cwd,
 };
 use crate::report::{
     classify_laine_error, cli_error_report, omit_consumers_snippets, omit_snippets,
@@ -79,6 +80,20 @@ struct ConsumersArgs {
 }
 
 #[derive(Deserialize)]
+struct SimulateArgs {
+    #[serde(flatten)]
+    selection: Selection,
+    method: HttpMethod,
+    path: String,
+    service: Option<String>,
+    producer_revision: Option<String>,
+    #[serde(flatten)]
+    change: SimulationChangeArgs,
+    #[serde(flatten)]
+    options: ReportOptions,
+}
+
+#[derive(Deserialize)]
 struct AnalyzeArgs {
     #[serde(flatten)]
     selection: Selection,
@@ -128,14 +143,16 @@ struct ValidateArgs {
 #[derive(Clone, Copy)]
 enum Tool {
     Consumers,
+    SimulateChange,
     Analyze,
     ExplainPolicy,
     WorkspaceValidate,
 }
 
 impl Tool {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Consumers,
+        Self::SimulateChange,
         Self::Analyze,
         Self::ExplainPolicy,
         Self::WorkspaceValidate,
@@ -145,6 +162,7 @@ impl Tool {
     fn name(self) -> &'static str {
         match self {
             Self::Consumers => "laine_consumers",
+            Self::SimulateChange => "laine_simulate_change",
             Self::Analyze => "laine_analyze",
             Self::ExplainPolicy => "laine_explain_policy",
             Self::WorkspaceValidate => "laine_workspace_validate",
@@ -172,7 +190,7 @@ impl Tool {
                 ("no_cache".into(), flag()),
             ]);
         }
-        if matches!(self, Self::Analyze | Self::Consumers) {
+        if matches!(self, Self::Analyze | Self::Consumers | Self::SimulateChange) {
             properties.extend([
                 ("no_snippets".into(), flag()),
                 ("include_repo_roots".into(), flag()),
@@ -204,6 +222,40 @@ impl Tool {
                 (
                     "Find direct and indirect consumers of an HTTP endpoint or response field.",
                     &["method", "path"],
+                )
+            }
+            Self::SimulateChange => {
+                let nonblank = || json!({"type": "string", "minLength": 1, "pattern": "\\S"});
+                properties.extend([
+                    ("method".into(), method()),
+                    ("path".into(), nonblank()),
+                    ("service".into(), string()),
+                    (
+                        "producer_revision".into(),
+                        json!({"type": "string", "default": "HEAD"}),
+                    ),
+                    (
+                        "change".into(),
+                        json!({"type": "string", "enum": CliSimulatedChangeKind::ALL}),
+                    ),
+                ]);
+                for key in SIMULATION_FIELDS {
+                    properties.insert(key.into(), nonblank());
+                }
+                properties.insert(
+                    "location".into(),
+                    json!({"type": "string", "enum": ["query", "header"]}),
+                );
+                properties.insert(
+                    "status_code".into(),
+                    json!({
+                        "type": "string", "minLength": 1, "pattern": "\\S",
+                        "description": "Response status code. Defaults to 200 for response field changes."
+                    }),
+                );
+                (
+                    "Predict the consumer impact and policy result of a hypothetical contract change.",
+                    &["method", "path", "change"],
                 )
             }
             Self::Analyze => {
@@ -244,7 +296,7 @@ impl Tool {
             }
         };
 
-        json!({
+        let mut definition = json!({
             "name": self.name(),
             "description": description,
             "inputSchema": {
@@ -255,7 +307,12 @@ impl Tool {
                 "readOnlyHint": true, "destructiveHint": false,
                 "idempotentHint": true, "openWorldHint": false
             }
-        })
+        });
+        if matches!(self, Self::SimulateChange) {
+            definition["inputSchema"]["oneOf"] =
+                json!(CliSimulatedChangeKind::ALL.map(simulation_variant));
+        }
+        definition
     }
 
     // Validate optional fields before Serde applies defaults, then run the typed handler.
@@ -276,6 +333,25 @@ impl Tool {
                     return None;
                 }
                 consumers(args, defaults)
+            }
+            Self::SimulateChange => {
+                let args: SimulateArgs = parse_args(arguments)?;
+                let change = args.change.validate(&args.path).ok()?;
+                let (config_path, workspace) = args.selection.target(defaults);
+                simulate_change(
+                    &SimulateRequest {
+                        config_path,
+                        workspace: workspace.map(str::to_owned),
+                        service: args.service,
+                        method: args.method,
+                        path: args.path,
+                        change,
+                        producer_revision: args.producer_revision.unwrap_or_else(|| "HEAD".into()),
+                    },
+                    args.selection.cwd(),
+                    args.options,
+                    defaults,
+                )
             }
             Self::Analyze => analyze(parse_args(arguments)?, defaults),
             Self::ExplainPolicy => {
@@ -298,10 +374,10 @@ impl Tool {
             }
         };
         Some(result.unwrap_or_else(|error| {
-            let command = if matches!(self, Self::Consumers) {
-                "Consumers"
-            } else {
-                "Analysis"
+            let command = match self {
+                Self::Consumers => "Consumers",
+                Self::SimulateChange => "Simulate",
+                _ => "Analysis",
             };
             let (code, remediation, message) = classify_laine_error(command, &error);
             tool_result(
@@ -311,6 +387,18 @@ impl Tool {
             )
         }))
     }
+}
+
+// Advertise the required and forbidden fields for each hypothetical change.
+fn simulation_variant(change: CliSimulatedChangeKind) -> Value {
+    let (required, optional) = change.fields();
+    let mut properties = Map::from_iter([("change".into(), json!({"const": change}))]);
+    for key in SIMULATION_FIELDS {
+        if !required.contains(&key) && !optional.contains(&key) {
+            properties.insert(key.into(), Value::Bool(false));
+        }
+    }
+    json!({"required": required, "properties": properties})
 }
 
 // Discard parser diagnostics that may contain user input.
@@ -523,6 +611,26 @@ fn consumers(args: ConsumersArgs, defaults: &ServerDefaults) -> Result<Value> {
         json!(report),
         false,
     ))
+}
+
+// Evaluate a hypothetical change and return the report even if policy blocks it.
+fn simulate_change(
+    request: &SimulateRequest,
+    cwd: Result<PathBuf>,
+    options: ReportOptions,
+    defaults: &ServerDefaults,
+) -> Result<Value> {
+    let mut report = run_simulation_from_cwd(
+        request,
+        &cwd?,
+        defaults.no_cache || options.no_cache,
+        options.include_repo_roots,
+        options.consumer_revision,
+    )?;
+    if defaults.no_snippets || options.no_snippets {
+        omit_snippets(&mut report);
+    }
+    Ok(tool_result(render_markdown(&report), json!(report), false))
 }
 
 // Treat a policy block as a completed analysis and return the canonical report.

@@ -1152,6 +1152,7 @@ fn detect_openapi_file(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
+// Infers the producer framework and its route defaults from project files.
 fn detect_backend_framework(
     repo_root: &Path,
 ) -> (Option<RouteFramework>, Vec<PathBuf>, Option<String>) {
@@ -1176,20 +1177,20 @@ fn detect_backend_framework(
         return (Some(RouteFramework::Laravel), Vec::new(), None);
     }
 
-    // 2. Express (Node/TS)
+    // 2. Express and Fastify (Node/TS)
     if let Ok(raw_pkg) = fs::read_to_string(repo_root.join("package.json"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw_pkg)
     {
-        let has_express = json
-            .get("dependencies")
-            .and_then(|d| d.get("express"))
-            .is_some()
-            || json
-                .get("devDependencies")
-                .and_then(|d| d.get("express"))
-                .is_some();
-        if has_express {
-            return (Some(RouteFramework::Express), Vec::new(), None);
+        for (package, framework) in [
+            ("express", RouteFramework::Express),
+            ("fastify", RouteFramework::Fastify),
+        ] {
+            if ["dependencies", "devDependencies"]
+                .iter()
+                .any(|group| json.get(group).and_then(|deps| deps.get(package)).is_some())
+            {
+                return (Some(framework), Vec::new(), None);
+            }
         }
     }
 
@@ -1215,6 +1216,7 @@ fn detect_backend_framework(
     (None, Vec::new(), None)
 }
 
+// Labels the discovered producer or consumer for the workspace scan.
 fn describe_detected_kind(
     repo_root: &Path,
     framework: Option<RouteFramework>,
@@ -1228,6 +1230,7 @@ fn describe_detected_kind(
         parts.push(match fw {
             RouteFramework::Laravel => "Laravel API",
             RouteFramework::Express => "Express API",
+            RouteFramework::Fastify => "Fastify API",
             RouteFramework::FastApi => "FastAPI",
             RouteFramework::Flask => "Flask API",
         });

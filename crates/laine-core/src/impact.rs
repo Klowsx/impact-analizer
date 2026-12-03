@@ -330,7 +330,7 @@ pub fn analyze_impact(graph: &DependencyGraph, mut input: ImpactInput<'_>) -> An
     }
 }
 
-// Selecciona el lado del diff que define el cambio y conserva ambos lados para cambios de tipo.
+// Selects the revision that defines the change and retains both revisions for type changes.
 fn producer_sources(
     input: &ImpactInput<'_>,
     change: &ContractChange,
@@ -373,7 +373,7 @@ fn producer_sources(
             if !source.file.is_empty() {
                 result.file.clone_from(&source.file);
             }
-            result.json_pointer = Some(source.pointer.clone());
+            result.json_pointer = (!source.pointer.is_empty()).then(|| source.pointer.clone());
             result.span = source.span.clone();
             result.line = source.span.as_ref().map(|span| span.line);
         } else if matches!(change, ContractChange::EndpointRemoved { .. }) {

@@ -154,6 +154,7 @@ pub struct WorkspaceConfig {
 #[serde(rename_all = "lowercase")]
 pub enum RouteFramework {
     Express,
+    Fastify,
     Laravel,
     FastApi,
     Flask,
@@ -163,7 +164,7 @@ pub enum RouteFramework {
 pub struct RouteSourceConfig {
     pub framework: RouteFramework,
     /// Optional list of files that contribute route operations, relative to the service root.
-    /// Express and FastAPI also scan other source files in the revision for router mounts.
+    /// Express, Fastify, and FastAPI also scan other source files in the revision for mounts.
     /// A listed router without a mount chain or a listed mount exposing an unlisted operation
     /// makes route extraction incomplete.
     #[serde(default)]
